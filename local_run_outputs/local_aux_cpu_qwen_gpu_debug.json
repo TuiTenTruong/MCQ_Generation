@@ -1,0 +1,2990 @@
+[
+  {
+    "segments": 4,
+    "nodes_count": 16,
+    "edges_count": 23,
+    "focus_keyphrases": [
+      "theodore hesburgh library",
+      "notre dame stadium",
+      "life mural designed",
+      "touchdown jesus proximity",
+      "library adorned word",
+      "completed 1963 building",
+      "house main collection",
+      "university divided main",
+      "millard sheets",
+      "arms appearing",
+      "story",
+      "make signal"
+    ],
+    "nodes": [
+      {
+        "id": "main_library",
+        "name": "main library",
+        "canonical_name": "main library",
+        "type": "FAC",
+        "score": 0.5673,
+        "quality_score": 1.0,
+        "final_score": 0.8318,
+        "aliases": [
+          "main library"
+        ],
+        "contexts": [
+          "The library system of the university is divided between the main library and each of the colleges and schools."
+        ],
+        "candidate_sources": [
+          "triple_endpoint"
+        ],
+        "source_counts": {
+          "triple_endpoint": 1
+        },
+        "candidate_scores": [
+          {
+            "node_quality": 1.0,
+            "source_reliability": 0.4726666666666666,
+            "keybert_score": 0.5673,
+            "mention_support": 1.0,
+            "edge_support": 0.4726666666666666,
+            "supporting_triple_score": 0.4726666666666666,
+            "final_score": 0.7363333333333334
+          }
+        ],
+        "type_votes": {
+          "FAC": 0.86
+        },
+        "edge_support": 0.4726666666666666,
+        "frequency": 1,
+        "graph_level": "entity",
+        "node_kind": "entity",
+        "schema_role": "entity"
+      },
+      {
+        "id": "theodore_m_hesburgh_library",
+        "name": "Theodore M. Hesburgh Library",
+        "canonical_name": "theodore m. hesburgh library",
+        "type": "FAC",
+        "score": 0.836,
+        "quality_score": 1.0,
+        "final_score": 0.9408,
+        "aliases": [
+          "Theodore M. Hesburgh Library"
+        ],
+        "contexts": [
+          "The main building is the 14-story Theodore M. Hesburgh Library, completed in 1963, which is the third building to house the main collection of books."
+        ],
+        "candidate_sources": [
+          "triple_endpoint"
+        ],
+        "source_counts": {
+          "triple_endpoint": 2
+        },
+        "candidate_scores": [
+          {
+            "node_quality": 1.0,
+            "source_reliability": 0.8085000000000001,
+            "keybert_score": 0.0,
+            "mention_support": 1.0,
+            "edge_support": 0.8085000000000001,
+            "supporting_triple_score": 0.8085000000000001,
+            "final_score": 0.9042500000000001
+          },
+          {
+            "node_quality": 1.0,
+            "source_reliability": 0.836,
+            "keybert_score": 0.0,
+            "mention_support": 1.0,
+            "edge_support": 0.836,
+            "supporting_triple_score": 0.836,
+            "final_score": 0.918
+          }
+        ],
+        "type_votes": {
+          "FAC": 0.918
+        },
+        "edge_support": 0.836,
+        "frequency": 1,
+        "graph_level": "entity",
+        "node_kind": "entity",
+        "schema_role": "entity"
+      },
+      {
+        "id": "millard_sheet",
+        "name": "Millard Sheets",
+        "canonical_name": "millard sheet",
+        "type": "PERSON",
+        "score": 0.581,
+        "quality_score": 1.0,
+        "final_score": 0.8643000000000001,
+        "aliases": [
+          "Millard Sheets"
+        ],
+        "contexts": [
+          "The front of the library is adorned with the Word of Life mural designed by artist Millard Sheets.",
+          "This mural is popularly known as \"Touchdown Jesus\" because of the Word of Life mural designed by artist Millard Sheets' proximity to Notre Dame Stadium and Jesus' arms appearing to make the signal for a touchdown."
+        ],
+        "candidate_sources": [
+          "spacy_entity",
+          "triple_endpoint"
+        ],
+        "source_counts": {
+          "triple_endpoint": 1,
+          "spacy_entity": 2
+        },
+        "candidate_scores": [
+          {
+            "node_quality": 1.0,
+            "source_reliability": 0.581,
+            "keybert_score": 0.4256,
+            "mention_support": 1.0,
+            "edge_support": 0.581,
+            "supporting_triple_score": 0.581,
+            "final_score": 0.7905
+          },
+          {
+            "node_quality": 1.0,
+            "source_reliability": 0.9,
+            "keybert_score": 0.0,
+            "mention_support": 1.0,
+            "edge_support": 0.0,
+            "supporting_triple_score": 0.0,
+            "final_score": 0.775
+          },
+          {
+            "node_quality": 1.0,
+            "source_reliability": 0.9,
+            "keybert_score": 0.0,
+            "mention_support": 1.0,
+            "edge_support": 0.0,
+            "supporting_triple_score": 0.0,
+            "final_score": 0.775
+          }
+        ],
+        "type_votes": {
+          "PERSON": 2.8499999999999996
+        },
+        "edge_support": 0.581,
+        "frequency": 2,
+        "graph_level": "entity",
+        "node_kind": "entity",
+        "schema_role": "entity"
+      },
+      {
+        "id": "library_system_of_university",
+        "name": "library system of the university",
+        "canonical_name": "library system of university",
+        "type": "CONCEPT",
+        "type_votes": {
+          "CONCEPT": 0.4726666666666666
+        },
+        "score": 0.4726666666666666,
+        "quality_score": 1.0,
+        "aliases": [
+          "library system of the university"
+        ],
+        "contexts": [
+          "The library system of the university is divided between the main library and each of the colleges and schools."
+        ],
+        "candidate_sources": [
+          "triple_fallback"
+        ],
+        "source_counts": {
+          "triple_fallback": 1
+        },
+        "graph_level": "entity",
+        "node_kind": "entity",
+        "schema_role": "entity",
+        "frequency": 1
+      },
+      {
+        "id": "rel__main_library_part_of_library_system_of_university_library_system_of_university_be_divide_between_main_library_and_each_of_college_and_school",
+        "name": "part of",
+        "canonical_name": "part of",
+        "type": "RELATION",
+        "graph_level": "relation",
+        "node_kind": "relation",
+        "schema_role": "levi_relation",
+        "predicate": "part of",
+        "subject": "main library",
+        "object": "library system of the university",
+        "source_entity": "main_library",
+        "target_entity": "library_system_of_university",
+        "confidence": 0.78,
+        "score": 0.4726666666666666,
+        "quality_score": 1.0,
+        "final_score": 0.4726666666666666,
+        "sources": [
+          "rebel_openie"
+        ],
+        "evidence": [
+          "The library system of the university is divided between the main library and each of the colleges and schools."
+        ],
+        "aliases": [
+          "part of"
+        ],
+        "contexts": [
+          "The library system of the university is divided between the main library and each of the colleges and schools."
+        ],
+        "candidate_sources": [
+          "rebel_openie"
+        ],
+        "source_counts": {
+          "rebel_openie": 1
+        }
+      },
+      {
+        "id": "rel__library_system_of_university_divided_between_main_library_library_system_of_university_be_divide_between_main_library_and_each_of_college_and_school",
+        "name": "divided_between",
+        "canonical_name": "divided_between",
+        "type": "RELATION",
+        "graph_level": "relation",
+        "node_kind": "relation",
+        "schema_role": "levi_relation",
+        "predicate": "divided_between",
+        "subject": "The library system of the university",
+        "object": "the main library and each of the colleges and schools",
+        "source_entity": "library_system_of_university",
+        "target_entity": "main_library",
+        "confidence": 0.82,
+        "score": 0.8121666666666666,
+        "quality_score": 1.0,
+        "final_score": 0.8121666666666666,
+        "sources": [
+          "spacy_surface_divided_between"
+        ],
+        "evidence": [
+          "The library system of the university is divided between the main library and each of the colleges and schools."
+        ],
+        "aliases": [
+          "divided_between"
+        ],
+        "contexts": [
+          "The library system of the university is divided between the main library and each of the colleges and schools."
+        ],
+        "candidate_sources": [
+          "spacy_surface_divided_between"
+        ],
+        "source_counts": {
+          "spacy_surface_divided_between": 1
+        }
+      },
+      {
+        "id": "main_collection_of_book",
+        "name": "the main collection of books",
+        "canonical_name": "main collection of book",
+        "type": "CONCEPT",
+        "type_votes": {
+          "CONCEPT": 0.836
+        },
+        "score": 0.836,
+        "quality_score": 1.0,
+        "aliases": [
+          "the main collection of books"
+        ],
+        "contexts": [
+          "The main building is the 14-story Theodore M. Hesburgh Library, completed in 1963, which is the third building to house the main collection of books."
+        ],
+        "candidate_sources": [
+          "triple_fallback"
+        ],
+        "source_counts": {
+          "triple_fallback": 1
+        },
+        "graph_level": "entity",
+        "node_kind": "entity",
+        "schema_role": "entity",
+        "frequency": 1
+      },
+      {
+        "id": "rel__theodore_m_hesburgh_library_houses_main_collection_of_book_main_building_be_14_story_theodore_m_hesburgh_library_complete_in_1963_which_be_third_building_to_house_main_collection_of_book",
+        "name": "houses",
+        "canonical_name": "house",
+        "type": "RELATION",
+        "graph_level": "relation",
+        "node_kind": "relation",
+        "schema_role": "levi_relation",
+        "predicate": "houses",
+        "subject": "Theodore M. Hesburgh Library",
+        "object": "the main collection of books",
+        "source_entity": "theodore_m_hesburgh_library",
+        "target_entity": "main_collection_of_book",
+        "confidence": 0.84,
+        "score": 0.836,
+        "quality_score": 1.0,
+        "final_score": 0.836,
+        "sources": [
+          "spacy_surface_houses"
+        ],
+        "evidence": [
+          "The main building is the 14-story Theodore M. Hesburgh Library, completed in 1963, which is the third building to house the main collection of books."
+        ],
+        "aliases": [
+          "houses"
+        ],
+        "contexts": [
+          "The main building is the 14-story Theodore M. Hesburgh Library, completed in 1963, which is the third building to house the main collection of books."
+        ],
+        "candidate_sources": [
+          "spacy_surface_houses"
+        ],
+        "source_counts": {
+          "spacy_surface_houses": 1
+        }
+      },
+      {
+        "id": "word_of_life_mural",
+        "name": "Word of Life mural",
+        "canonical_name": "word of life mural",
+        "type": "CONCEPT",
+        "type_votes": {
+          "CONCEPT": 0.581
+        },
+        "score": 0.581,
+        "quality_score": 1.0,
+        "aliases": [
+          "Word of Life mural"
+        ],
+        "contexts": [
+          "The front of the library is adorned with the Word of Life mural designed by artist Millard Sheets."
+        ],
+        "candidate_sources": [
+          "triple_fallback"
+        ],
+        "source_counts": {
+          "triple_fallback": 1
+        },
+        "graph_level": "entity",
+        "node_kind": "entity",
+        "schema_role": "entity",
+        "frequency": 1
+      },
+      {
+        "id": "rel__word_of_life_mural_created_by_millard_sheet_front_of_library_be_adorn_with_word_of_life_mural_design_by_artist_millard_sheets",
+        "name": "created_by",
+        "canonical_name": "created_by",
+        "type": "RELATION",
+        "graph_level": "relation",
+        "node_kind": "relation",
+        "schema_role": "levi_relation",
+        "predicate": "created_by",
+        "subject": "Word of Life mural",
+        "object": "Millard Sheets",
+        "source_entity": "word_of_life_mural",
+        "target_entity": "millard_sheet",
+        "confidence": 0.78,
+        "score": 0.581,
+        "quality_score": 1.0,
+        "final_score": 0.581,
+        "sources": [
+          "rebel_openie"
+        ],
+        "evidence": [
+          "The front of the library is adorned with the Word of Life mural designed by artist Millard Sheets.",
+          "This mural is popularly known as \"Touchdown Jesus\" because of the Word of Life mural designed by artist Millard Sheets' proximity to Notre Dame Stadium and Jesus' arms appearing to make the signal for a touchdown."
+        ],
+        "aliases": [
+          "created_by"
+        ],
+        "contexts": [
+          "The front of the library is adorned with the Word of Life mural designed by artist Millard Sheets.",
+          "This mural is popularly known as \"Touchdown Jesus\" because of the Word of Life mural designed by artist Millard Sheets' proximity to Notre Dame Stadium and Jesus' arms appearing to make the signal for a touchdown."
+        ],
+        "candidate_sources": [
+          "rebel_openie"
+        ],
+        "source_counts": {
+          "rebel_openie": 1
+        }
+      },
+      {
+        "id": "topic__theodore_hesburgh_library",
+        "name": "theodore hesburgh library",
+        "canonical_name": "theodore hesburgh library",
+        "type": "TOPIC",
+        "graph_level": "topic",
+        "node_kind": "topic",
+        "schema_role": "concept_topic",
+        "score": 0.97,
+        "quality_score": 1.0,
+        "final_score": 0.97,
+        "aliases": [
+          "theodore hesburgh library"
+        ],
+        "contexts": [],
+        "candidate_sources": [
+          "keybert"
+        ],
+        "source_counts": {
+          "keybert": 1
+        },
+        "type_votes": {
+          "TOPIC": 1.0
+        },
+        "topic_rank": 1
+      },
+      {
+        "id": "topic__notre_dame_stadium",
+        "name": "notre dame stadium",
+        "canonical_name": "notre dame stadium",
+        "type": "TOPIC",
+        "graph_level": "topic",
+        "node_kind": "topic",
+        "schema_role": "concept_topic",
+        "score": 0.94,
+        "quality_score": 1.0,
+        "final_score": 0.94,
+        "aliases": [
+          "notre dame stadium"
+        ],
+        "contexts": [],
+        "candidate_sources": [
+          "keybert"
+        ],
+        "source_counts": {
+          "keybert": 1
+        },
+        "type_votes": {
+          "TOPIC": 1.0
+        },
+        "topic_rank": 2
+      },
+      {
+        "id": "topic__life_mural_design",
+        "name": "life mural designed",
+        "canonical_name": "life mural design",
+        "type": "TOPIC",
+        "graph_level": "topic",
+        "node_kind": "topic",
+        "schema_role": "concept_topic",
+        "score": 0.91,
+        "quality_score": 1.0,
+        "final_score": 0.91,
+        "aliases": [
+          "life mural designed"
+        ],
+        "contexts": [],
+        "candidate_sources": [
+          "keybert"
+        ],
+        "source_counts": {
+          "keybert": 1
+        },
+        "type_votes": {
+          "TOPIC": 1.0
+        },
+        "topic_rank": 3
+      },
+      {
+        "id": "topic__touchdown_jesus_proximity",
+        "name": "touchdown jesus proximity",
+        "canonical_name": "touchdown jesus proximity",
+        "type": "TOPIC",
+        "graph_level": "topic",
+        "node_kind": "topic",
+        "schema_role": "concept_topic",
+        "score": 0.88,
+        "quality_score": 1.0,
+        "final_score": 0.88,
+        "aliases": [
+          "touchdown jesus proximity"
+        ],
+        "contexts": [],
+        "candidate_sources": [
+          "keybert"
+        ],
+        "source_counts": {
+          "keybert": 1
+        },
+        "type_votes": {
+          "TOPIC": 1.0
+        },
+        "topic_rank": 4
+      },
+      {
+        "id": "topic__library_adorn_word",
+        "name": "library adorned word",
+        "canonical_name": "library adorn word",
+        "type": "TOPIC",
+        "graph_level": "topic",
+        "node_kind": "topic",
+        "schema_role": "concept_topic",
+        "score": 0.85,
+        "quality_score": 1.0,
+        "final_score": 0.85,
+        "aliases": [
+          "library adorned word"
+        ],
+        "contexts": [],
+        "candidate_sources": [
+          "keybert"
+        ],
+        "source_counts": {
+          "keybert": 1
+        },
+        "type_votes": {
+          "TOPIC": 1.0
+        },
+        "topic_rank": 5
+      },
+      {
+        "id": "topic__complete_1963_building",
+        "name": "completed 1963 building",
+        "canonical_name": "complete 1963 building",
+        "type": "TOPIC",
+        "graph_level": "topic",
+        "node_kind": "topic",
+        "schema_role": "concept_topic",
+        "score": 0.8200000000000001,
+        "quality_score": 1.0,
+        "final_score": 0.8200000000000001,
+        "aliases": [
+          "completed 1963 building"
+        ],
+        "contexts": [],
+        "candidate_sources": [
+          "keybert"
+        ],
+        "source_counts": {
+          "keybert": 1
+        },
+        "type_votes": {
+          "TOPIC": 1.0
+        },
+        "topic_rank": 6
+      }
+    ],
+    "candidate_nodes": [
+      {
+        "id": "main_library",
+        "name": "main library",
+        "canonical_name": "main library",
+        "type": "FAC",
+        "score": 0.5673,
+        "quality_score": 1.0,
+        "final_score": 0.7363333333333334,
+        "aliases": [
+          "main library"
+        ],
+        "contexts": [
+          "The library system of the university is divided between the main library and each of the colleges and schools."
+        ],
+        "candidate_sources": [
+          "triple_endpoint"
+        ],
+        "source_counts": {
+          "triple_endpoint": 1
+        },
+        "candidate_scores": [
+          {
+            "node_quality": 1.0,
+            "source_reliability": 0.4726666666666666,
+            "keybert_score": 0.5673,
+            "mention_support": 1.0,
+            "edge_support": 0.4726666666666666,
+            "supporting_triple_score": 0.4726666666666666,
+            "final_score": 0.7363333333333334
+          }
+        ],
+        "type_votes": {
+          "FAC": 0.86
+        },
+        "_type_vote_records": {
+          "('triple_endpoint', 'candidate', 'library system of university be divide between main library and each of college and school', 'FAC')": {
+            "type": "FAC",
+            "confidence": 0.86,
+            "source": "triple_endpoint",
+            "relation": "candidate",
+            "evidence": "The library system of the university is divided between the main library and each of the colleges and schools."
+          }
+        }
+      },
+      {
+        "id": "theodore_m_hesburgh_library",
+        "name": "Theodore M. Hesburgh Library",
+        "canonical_name": "theodore m. hesburgh library",
+        "type": "FAC",
+        "score": 0.836,
+        "quality_score": 1.0,
+        "final_score": 0.918,
+        "aliases": [
+          "Theodore M. Hesburgh Library"
+        ],
+        "contexts": [
+          "The main building is the 14-story Theodore M. Hesburgh Library, completed in 1963, which is the third building to house the main collection of books."
+        ],
+        "candidate_sources": [
+          "triple_endpoint"
+        ],
+        "source_counts": {
+          "triple_endpoint": 2
+        },
+        "candidate_scores": [
+          {
+            "node_quality": 1.0,
+            "source_reliability": 0.8085000000000001,
+            "keybert_score": 0.0,
+            "mention_support": 1.0,
+            "edge_support": 0.8085000000000001,
+            "supporting_triple_score": 0.8085000000000001,
+            "final_score": 0.9042500000000001
+          },
+          {
+            "node_quality": 1.0,
+            "source_reliability": 0.836,
+            "keybert_score": 0.0,
+            "mention_support": 1.0,
+            "edge_support": 0.836,
+            "supporting_triple_score": 0.836,
+            "final_score": 0.918
+          }
+        ],
+        "type_votes": {
+          "FAC": 0.918
+        },
+        "_type_vote_records": {
+          "('triple_endpoint', 'candidate', 'main building be 14 story theodore m. hesburgh library complete in 1963 which be third building to house main collection of book', 'FAC')": {
+            "type": "FAC",
+            "confidence": 0.918,
+            "source": "triple_endpoint",
+            "relation": "candidate",
+            "evidence": "The main building is the 14-story Theodore M. Hesburgh Library, completed in 1963, which is the third building to house the main collection of books."
+          }
+        }
+      },
+      {
+        "id": "1963",
+        "name": "1963",
+        "canonical_name": "1963",
+        "type": "DATE",
+        "score": 0.8085000000000001,
+        "quality_score": 1.0,
+        "final_score": 0.9042500000000001,
+        "aliases": [
+          "1963"
+        ],
+        "contexts": [
+          "The main building is the 14-story Theodore M. Hesburgh Library, completed in 1963, which is the third building to house the main collection of books."
+        ],
+        "candidate_sources": [
+          "triple_endpoint"
+        ],
+        "source_counts": {
+          "triple_endpoint": 1
+        },
+        "candidate_scores": [
+          {
+            "node_quality": 1.0,
+            "source_reliability": 0.8085000000000001,
+            "keybert_score": 0.0,
+            "mention_support": 1.0,
+            "edge_support": 0.8085000000000001,
+            "supporting_triple_score": 0.8085000000000001,
+            "final_score": 0.9042500000000001
+          }
+        ],
+        "type_votes": {
+          "DATE": 0.9042500000000001
+        },
+        "_type_vote_records": {
+          "('triple_endpoint', 'candidate', 'main building be 14 story theodore m. hesburgh library complete in 1963 which be third building to house main collection of book', 'DATE')": {
+            "type": "DATE",
+            "confidence": 0.9042500000000001,
+            "source": "triple_endpoint",
+            "relation": "candidate",
+            "evidence": "The main building is the 14-story Theodore M. Hesburgh Library, completed in 1963, which is the third building to house the main collection of books."
+          }
+        }
+      },
+      {
+        "id": "millard_sheet",
+        "name": "Millard Sheets",
+        "canonical_name": "millard sheet",
+        "type": "PERSON",
+        "score": 0.581,
+        "quality_score": 1.0,
+        "final_score": 0.7905,
+        "aliases": [
+          "Millard Sheets"
+        ],
+        "contexts": [
+          "The front of the library is adorned with the Word of Life mural designed by artist Millard Sheets.",
+          "This mural is popularly known as \"Touchdown Jesus\" because of the Word of Life mural designed by artist Millard Sheets' proximity to Notre Dame Stadium and Jesus' arms appearing to make the signal for a touchdown."
+        ],
+        "candidate_sources": [
+          "spacy_entity",
+          "triple_endpoint"
+        ],
+        "source_counts": {
+          "triple_endpoint": 1,
+          "spacy_entity": 2
+        },
+        "candidate_scores": [
+          {
+            "node_quality": 1.0,
+            "source_reliability": 0.581,
+            "keybert_score": 0.4256,
+            "mention_support": 1.0,
+            "edge_support": 0.581,
+            "supporting_triple_score": 0.581,
+            "final_score": 0.7905
+          },
+          {
+            "node_quality": 1.0,
+            "source_reliability": 0.9,
+            "keybert_score": 0.0,
+            "mention_support": 1.0,
+            "edge_support": 0.0,
+            "supporting_triple_score": 0.0,
+            "final_score": 0.775
+          },
+          {
+            "node_quality": 1.0,
+            "source_reliability": 0.9,
+            "keybert_score": 0.0,
+            "mention_support": 1.0,
+            "edge_support": 0.0,
+            "supporting_triple_score": 0.0,
+            "final_score": 0.775
+          }
+        ],
+        "type_votes": {
+          "PERSON": 2.8499999999999996
+        },
+        "_type_vote_records": {
+          "('triple_endpoint', 'candidate', 'front of library be adorn with word of life mural design by artist millard sheets', 'PERSON')": {
+            "type": "PERSON",
+            "confidence": 0.95,
+            "source": "triple_endpoint",
+            "relation": "candidate",
+            "evidence": "The front of the library is adorned with the Word of Life mural designed by artist Millard Sheets."
+          },
+          "('spacy_entity', 'candidate', 'front of library be adorn with word of life mural design by artist millard sheets', 'PERSON')": {
+            "type": "PERSON",
+            "confidence": 0.95,
+            "source": "spacy_entity",
+            "relation": "candidate",
+            "evidence": "The front of the library is adorned with the Word of Life mural designed by artist Millard Sheets."
+          },
+          "('spacy_entity', 'candidate', 'mural be popularly know as touchdown jesus because of word of life mural design by artist millard sheets proximity to notre dame stadium and jesus arm appear to make signal for touchdown', 'PERSON')": {
+            "type": "PERSON",
+            "confidence": 0.95,
+            "source": "spacy_entity",
+            "relation": "candidate",
+            "evidence": "This mural is popularly known as \"Touchdown Jesus\" because of the Word of Life mural designed by artist Millard Sheets' proximity to Notre Dame Stadium and Jesus' arms appearing to make the signal for a touchdown."
+          }
+        }
+      }
+    ],
+    "isolated_nodes": [],
+    "triples": [
+      {
+        "subject": "main library",
+        "predicate": "part of",
+        "object": "library system of the university",
+        "literal": false,
+        "literal_value_type": "",
+        "object_type": "",
+        "evidence": "The library system of the university is divided between the main library and each of the colleges and schools.",
+        "confidence": 0.78,
+        "score": 0.4726666666666666,
+        "source": "rebel_openie",
+        "negated": false,
+        "modal": false,
+        "modal_source": "",
+        "attribution": false,
+        "attributed": false,
+        "attribution_source": "",
+        "predicate_surface": "part of",
+        "predicate_lemma": "part of",
+        "relation_grounding": {
+          "method": "rebel_openie",
+          "verb_index": -1,
+          "confidence": 0.78
+        },
+        "subject_span": [
+          60,
+          72
+        ],
+        "object_span": [
+          4,
+          36
+        ],
+        "score_features": {
+          "raw_confidence": 0.78,
+          "span_grounding": 1.0,
+          "argument_quality": 1.0,
+          "predicate_grounding": 0.0,
+          "relation_grounding": {
+            "method": "rebel_openie",
+            "verb_index": -1,
+            "confidence": 0.78
+          },
+          "relation_grounding_score": 0.78,
+          "syntactic_confidence": 0.78,
+          "source_reliability": 0.78,
+          "specificity": 0.6666666666666666,
+          "source_agreement": 0.0,
+          "modal": false,
+          "modal_source": "",
+          "negated": false,
+          "attribution": false,
+          "attribution_source": "",
+          "penalties": 0.2,
+          "minimum_required": 0.0,
+          "final_score": 0.4726666666666666
+        },
+        "evidence_list": [
+          "The library system of the university is divided between the main library and each of the colleges and schools."
+        ],
+        "duplicate_count": 1
+      },
+      {
+        "subject": "The library system of the university",
+        "predicate": "divided_between",
+        "object": "the main library and each of the colleges and schools",
+        "literal": false,
+        "literal_value_type": "",
+        "object_type": "",
+        "evidence": "The library system of the university is divided between the main library and each of the colleges and schools.",
+        "confidence": 0.82,
+        "score": 0.8121666666666666,
+        "source": "spacy_surface_divided_between",
+        "negated": false,
+        "modal": false,
+        "modal_source": "",
+        "attribution": false,
+        "attributed": false,
+        "attribution_source": "",
+        "predicate_surface": "divided_between",
+        "predicate_lemma": "divided between",
+        "relation_grounding": {
+          "method": "surface_pattern",
+          "verb_index": -1,
+          "confidence": 0.82
+        },
+        "subject_span": [
+          0,
+          36
+        ],
+        "object_span": [
+          56,
+          109
+        ],
+        "score_features": {
+          "raw_confidence": 0.82,
+          "span_grounding": 1.0,
+          "argument_quality": 1.0,
+          "predicate_grounding": 1.0,
+          "relation_grounding": {
+            "method": "surface_pattern",
+            "verb_index": -1,
+            "confidence": 0.82
+          },
+          "relation_grounding_score": 0.82,
+          "syntactic_confidence": 0.82,
+          "source_reliability": 0.45,
+          "specificity": 0.6666666666666666,
+          "source_agreement": 0.0,
+          "modal": false,
+          "modal_source": "",
+          "negated": false,
+          "attribution": false,
+          "attribution_source": "",
+          "penalties": 0.0,
+          "minimum_required": 0.0,
+          "final_score": 0.8121666666666666
+        },
+        "evidence_list": [
+          "The library system of the university is divided between the main library and each of the colleges and schools."
+        ],
+        "duplicate_count": 1
+      },
+      {
+        "subject": "Theodore M. Hesburgh Library",
+        "predicate": "completed_in",
+        "object": "1963",
+        "literal": true,
+        "literal_value_type": "DATE_TIME",
+        "object_type": "DATE_TIME",
+        "evidence": "The main building is the 14-story Theodore M. Hesburgh Library, completed in 1963, which is the third building to house the main collection of books.",
+        "confidence": 0.78,
+        "score": 0.8085000000000001,
+        "source": "rebel_openie",
+        "negated": false,
+        "modal": false,
+        "modal_source": "",
+        "attribution": false,
+        "attributed": false,
+        "attribution_source": "",
+        "predicate_surface": "inception",
+        "predicate_lemma": "inception",
+        "relation_grounding": {
+          "method": "rebel_openie",
+          "verb_index": -1,
+          "confidence": 0.78
+        },
+        "subject_span": [
+          34,
+          62
+        ],
+        "object_span": [
+          77,
+          81
+        ],
+        "score_features": {
+          "raw_confidence": 0.78,
+          "span_grounding": 1.0,
+          "argument_quality": 0.925,
+          "predicate_grounding": 1.0,
+          "relation_grounding": {
+            "method": "rebel_openie",
+            "verb_index": -1,
+            "confidence": 0.78
+          },
+          "relation_grounding_score": 0.78,
+          "syntactic_confidence": 0.78,
+          "source_reliability": 0.78,
+          "specificity": 0.675,
+          "source_agreement": 0.0,
+          "modal": false,
+          "modal_source": "",
+          "negated": false,
+          "attribution": false,
+          "attribution_source": "",
+          "penalties": 0.0,
+          "minimum_required": 0.0,
+          "final_score": 0.8085000000000001
+        },
+        "evidence_list": [
+          "The main building is the 14-story Theodore M. Hesburgh Library, completed in 1963, which is the third building to house the main collection of books."
+        ],
+        "duplicate_count": 1
+      },
+      {
+        "subject": "Theodore M. Hesburgh Library",
+        "predicate": "houses",
+        "object": "the main collection of books",
+        "literal": false,
+        "literal_value_type": "",
+        "object_type": "",
+        "evidence": "The main building is the 14-story Theodore M. Hesburgh Library, completed in 1963, which is the third building to house the main collection of books.",
+        "confidence": 0.84,
+        "score": 0.836,
+        "source": "spacy_surface_houses",
+        "negated": false,
+        "modal": false,
+        "modal_source": "",
+        "attribution": false,
+        "attributed": false,
+        "attribution_source": "",
+        "predicate_surface": "houses",
+        "predicate_lemma": "houses",
+        "relation_grounding": {
+          "method": "surface_pattern",
+          "verb_index": -1,
+          "confidence": 0.84
+        },
+        "subject_span": [
+          34,
+          62
+        ],
+        "object_span": [
+          120,
+          148
+        ],
+        "score_features": {
+          "raw_confidence": 0.84,
+          "span_grounding": 1.0,
+          "argument_quality": 1.0,
+          "predicate_grounding": 1.0,
+          "relation_grounding": {
+            "method": "surface_pattern",
+            "verb_index": -1,
+            "confidence": 0.84
+          },
+          "relation_grounding_score": 0.84,
+          "syntactic_confidence": 0.84,
+          "source_reliability": 0.45,
+          "specificity": 0.875,
+          "source_agreement": 0.0,
+          "modal": false,
+          "modal_source": "",
+          "negated": false,
+          "attribution": false,
+          "attribution_source": "",
+          "penalties": 0.0,
+          "minimum_required": 0.0,
+          "final_score": 0.836
+        },
+        "evidence_list": [
+          "The main building is the 14-story Theodore M. Hesburgh Library, completed in 1963, which is the third building to house the main collection of books."
+        ],
+        "duplicate_count": 1
+      },
+      {
+        "subject": "Word of Life mural",
+        "predicate": "created_by",
+        "object": "Millard Sheets",
+        "literal": false,
+        "literal_value_type": "",
+        "object_type": "",
+        "evidence": "The front of the library is adorned with the Word of Life mural designed by artist Millard Sheets.",
+        "confidence": 0.78,
+        "score": 0.581,
+        "source": "rebel_openie",
+        "negated": false,
+        "modal": false,
+        "modal_source": "",
+        "attribution": false,
+        "attributed": false,
+        "attribution_source": "",
+        "predicate_surface": "creator",
+        "predicate_lemma": "creator",
+        "relation_grounding": {
+          "method": "rebel_openie",
+          "verb_index": -1,
+          "confidence": 0.78
+        },
+        "subject_span": [
+          45,
+          63
+        ],
+        "object_span": [
+          83,
+          97
+        ],
+        "score_features": {
+          "raw_confidence": 0.78,
+          "span_grounding": 1.0,
+          "argument_quality": 1.0,
+          "predicate_grounding": 0.5,
+          "relation_grounding": {
+            "method": "rebel_openie",
+            "verb_index": -1,
+            "confidence": 0.78
+          },
+          "relation_grounding_score": 0.78,
+          "syntactic_confidence": 0.78,
+          "source_reliability": 0.78,
+          "specificity": 1.0,
+          "source_agreement": 0.0,
+          "modal": false,
+          "modal_source": "",
+          "negated": false,
+          "attribution": false,
+          "attribution_source": "",
+          "penalties": 0.2,
+          "minimum_required": 0.0,
+          "final_score": 0.581
+        },
+        "evidence_list": [
+          "The front of the library is adorned with the Word of Life mural designed by artist Millard Sheets.",
+          "This mural is popularly known as \"Touchdown Jesus\" because of the Word of Life mural designed by artist Millard Sheets' proximity to Notre Dame Stadium and Jesus' arms appearing to make the signal for a touchdown."
+        ],
+        "duplicate_count": 2
+      }
+    ],
+    "triple_extraction_stats": {
+      "sentences": 4,
+      "generated_triples": 6,
+      "rule_raw": 2,
+      "rebel_enabled": true,
+      "rebel_raw": 4,
+      "rebel_skipped_cpu": 0,
+      "rebel_postprocess_errors": 0,
+      "surface_rule_errors": 0,
+      "sentence_errors": 0,
+      "rebel_accepted": 3,
+      "rebel_error": "",
+      "rebel_model": "Babelscape/rebel-large",
+      "rebel_device": "cuda:0",
+      "rule_accepted": 2,
+      "validated_triples": 6,
+      "rejected_triples": 0,
+      "triple_rejection_reasons": {},
+      "deduplicated_split_object_triples": 0,
+      "deduplicated_triples": 1,
+      "total_triples": 5
+    },
+    "candidate_pipeline_stats": {
+      "sentences": 4,
+      "generated_triples": 6,
+      "rule_raw": 2,
+      "rebel_enabled": true,
+      "rebel_raw": 4,
+      "rebel_skipped_cpu": 0,
+      "rebel_postprocess_errors": 0,
+      "surface_rule_errors": 0,
+      "sentence_errors": 0,
+      "rebel_accepted": 3,
+      "rebel_error": "",
+      "rebel_model": "Babelscape/rebel-large",
+      "rebel_device": "cuda:0",
+      "rule_accepted": 2,
+      "validated_triples": 6,
+      "rejected_triples": 0,
+      "triple_rejection_reasons": {},
+      "deduplicated_split_object_triples": 0,
+      "deduplicated_triples": 1,
+      "total_triples": 5,
+      "generated_nodes": 12,
+      "generated_node_sources": {
+        "triple_endpoint": 10,
+        "spacy_entity": 2
+      },
+      "node_generation_mode": "triple_endpoint",
+      "validated_nodes": 7,
+      "rejected_nodes": 5,
+      "node_rejection_reasons": {
+        "bad_node_artifact": 5
+      },
+      "scored_nodes_kept": 7,
+      "assembled_nodes": 4,
+      "literal_only_nodes_removed": 1,
+      "instance_type_inferred_nodes": 0,
+      "triple_supported_nodes": 3,
+      "kept_repeated_important_entities": 0,
+      "removed_keybert_only_nodes_without_triples": 0,
+      "removed_unsupported_non_entity_nodes_without_triples": 0,
+      "isolated_candidate_nodes": [],
+      "generated_links": 0,
+      "validated_links": 0,
+      "scored_links_kept": 0,
+      "assembled_node_clusters": 3,
+      "entity_resolution_threshold": 0.9,
+      "topic_nodes": 6,
+      "topic_edges": 10,
+      "assembled_edges": 5,
+      "levi_relation_nodes": 4,
+      "skipped_self_loop_edges": 0,
+      "final_nodes": 16,
+      "final_edges": 23,
+      "literal_edges": 1
+    },
+    "graph": {
+      "schema": {
+        "graph_type": "heterogeneous_two_tier_levi",
+        "node_levels": [
+          "entity",
+          "topic",
+          "relation"
+        ],
+        "topic_edge": "belongs_to_topic",
+        "levi_transform": true,
+        "direct_fact_edges_retained_for_mcq": true
+      },
+      "nodes": [
+        {
+          "id": "main_library",
+          "name": "main library",
+          "canonical_name": "main library",
+          "type": "FAC",
+          "score": 0.5673,
+          "quality_score": 1.0,
+          "final_score": 0.8318,
+          "aliases": [
+            "main library"
+          ],
+          "contexts": [
+            "The library system of the university is divided between the main library and each of the colleges and schools."
+          ],
+          "candidate_sources": [
+            "triple_endpoint"
+          ],
+          "source_counts": {
+            "triple_endpoint": 1
+          },
+          "candidate_scores": [
+            {
+              "node_quality": 1.0,
+              "source_reliability": 0.4726666666666666,
+              "keybert_score": 0.5673,
+              "mention_support": 1.0,
+              "edge_support": 0.4726666666666666,
+              "supporting_triple_score": 0.4726666666666666,
+              "final_score": 0.7363333333333334
+            }
+          ],
+          "type_votes": {
+            "FAC": 0.86
+          },
+          "edge_support": 0.4726666666666666,
+          "frequency": 1,
+          "graph_level": "entity",
+          "node_kind": "entity",
+          "schema_role": "entity"
+        },
+        {
+          "id": "theodore_m_hesburgh_library",
+          "name": "Theodore M. Hesburgh Library",
+          "canonical_name": "theodore m. hesburgh library",
+          "type": "FAC",
+          "score": 0.836,
+          "quality_score": 1.0,
+          "final_score": 0.9408,
+          "aliases": [
+            "Theodore M. Hesburgh Library"
+          ],
+          "contexts": [
+            "The main building is the 14-story Theodore M. Hesburgh Library, completed in 1963, which is the third building to house the main collection of books."
+          ],
+          "candidate_sources": [
+            "triple_endpoint"
+          ],
+          "source_counts": {
+            "triple_endpoint": 2
+          },
+          "candidate_scores": [
+            {
+              "node_quality": 1.0,
+              "source_reliability": 0.8085000000000001,
+              "keybert_score": 0.0,
+              "mention_support": 1.0,
+              "edge_support": 0.8085000000000001,
+              "supporting_triple_score": 0.8085000000000001,
+              "final_score": 0.9042500000000001
+            },
+            {
+              "node_quality": 1.0,
+              "source_reliability": 0.836,
+              "keybert_score": 0.0,
+              "mention_support": 1.0,
+              "edge_support": 0.836,
+              "supporting_triple_score": 0.836,
+              "final_score": 0.918
+            }
+          ],
+          "type_votes": {
+            "FAC": 0.918
+          },
+          "edge_support": 0.836,
+          "frequency": 1,
+          "graph_level": "entity",
+          "node_kind": "entity",
+          "schema_role": "entity"
+        },
+        {
+          "id": "millard_sheet",
+          "name": "Millard Sheets",
+          "canonical_name": "millard sheet",
+          "type": "PERSON",
+          "score": 0.581,
+          "quality_score": 1.0,
+          "final_score": 0.8643000000000001,
+          "aliases": [
+            "Millard Sheets"
+          ],
+          "contexts": [
+            "The front of the library is adorned with the Word of Life mural designed by artist Millard Sheets.",
+            "This mural is popularly known as \"Touchdown Jesus\" because of the Word of Life mural designed by artist Millard Sheets' proximity to Notre Dame Stadium and Jesus' arms appearing to make the signal for a touchdown."
+          ],
+          "candidate_sources": [
+            "spacy_entity",
+            "triple_endpoint"
+          ],
+          "source_counts": {
+            "triple_endpoint": 1,
+            "spacy_entity": 2
+          },
+          "candidate_scores": [
+            {
+              "node_quality": 1.0,
+              "source_reliability": 0.581,
+              "keybert_score": 0.4256,
+              "mention_support": 1.0,
+              "edge_support": 0.581,
+              "supporting_triple_score": 0.581,
+              "final_score": 0.7905
+            },
+            {
+              "node_quality": 1.0,
+              "source_reliability": 0.9,
+              "keybert_score": 0.0,
+              "mention_support": 1.0,
+              "edge_support": 0.0,
+              "supporting_triple_score": 0.0,
+              "final_score": 0.775
+            },
+            {
+              "node_quality": 1.0,
+              "source_reliability": 0.9,
+              "keybert_score": 0.0,
+              "mention_support": 1.0,
+              "edge_support": 0.0,
+              "supporting_triple_score": 0.0,
+              "final_score": 0.775
+            }
+          ],
+          "type_votes": {
+            "PERSON": 2.8499999999999996
+          },
+          "edge_support": 0.581,
+          "frequency": 2,
+          "graph_level": "entity",
+          "node_kind": "entity",
+          "schema_role": "entity"
+        },
+        {
+          "id": "library_system_of_university",
+          "name": "library system of the university",
+          "canonical_name": "library system of university",
+          "type": "CONCEPT",
+          "type_votes": {
+            "CONCEPT": 0.4726666666666666
+          },
+          "score": 0.4726666666666666,
+          "quality_score": 1.0,
+          "aliases": [
+            "library system of the university"
+          ],
+          "contexts": [
+            "The library system of the university is divided between the main library and each of the colleges and schools."
+          ],
+          "candidate_sources": [
+            "triple_fallback"
+          ],
+          "source_counts": {
+            "triple_fallback": 1
+          },
+          "graph_level": "entity",
+          "node_kind": "entity",
+          "schema_role": "entity",
+          "frequency": 1
+        },
+        {
+          "id": "rel__main_library_part_of_library_system_of_university_library_system_of_university_be_divide_between_main_library_and_each_of_college_and_school",
+          "name": "part of",
+          "canonical_name": "part of",
+          "type": "RELATION",
+          "graph_level": "relation",
+          "node_kind": "relation",
+          "schema_role": "levi_relation",
+          "predicate": "part of",
+          "subject": "main library",
+          "object": "library system of the university",
+          "source_entity": "main_library",
+          "target_entity": "library_system_of_university",
+          "confidence": 0.78,
+          "score": 0.4726666666666666,
+          "quality_score": 1.0,
+          "final_score": 0.4726666666666666,
+          "sources": [
+            "rebel_openie"
+          ],
+          "evidence": [
+            "The library system of the university is divided between the main library and each of the colleges and schools."
+          ],
+          "aliases": [
+            "part of"
+          ],
+          "contexts": [
+            "The library system of the university is divided between the main library and each of the colleges and schools."
+          ],
+          "candidate_sources": [
+            "rebel_openie"
+          ],
+          "source_counts": {
+            "rebel_openie": 1
+          }
+        },
+        {
+          "id": "rel__library_system_of_university_divided_between_main_library_library_system_of_university_be_divide_between_main_library_and_each_of_college_and_school",
+          "name": "divided_between",
+          "canonical_name": "divided_between",
+          "type": "RELATION",
+          "graph_level": "relation",
+          "node_kind": "relation",
+          "schema_role": "levi_relation",
+          "predicate": "divided_between",
+          "subject": "The library system of the university",
+          "object": "the main library and each of the colleges and schools",
+          "source_entity": "library_system_of_university",
+          "target_entity": "main_library",
+          "confidence": 0.82,
+          "score": 0.8121666666666666,
+          "quality_score": 1.0,
+          "final_score": 0.8121666666666666,
+          "sources": [
+            "spacy_surface_divided_between"
+          ],
+          "evidence": [
+            "The library system of the university is divided between the main library and each of the colleges and schools."
+          ],
+          "aliases": [
+            "divided_between"
+          ],
+          "contexts": [
+            "The library system of the university is divided between the main library and each of the colleges and schools."
+          ],
+          "candidate_sources": [
+            "spacy_surface_divided_between"
+          ],
+          "source_counts": {
+            "spacy_surface_divided_between": 1
+          }
+        },
+        {
+          "id": "main_collection_of_book",
+          "name": "the main collection of books",
+          "canonical_name": "main collection of book",
+          "type": "CONCEPT",
+          "type_votes": {
+            "CONCEPT": 0.836
+          },
+          "score": 0.836,
+          "quality_score": 1.0,
+          "aliases": [
+            "the main collection of books"
+          ],
+          "contexts": [
+            "The main building is the 14-story Theodore M. Hesburgh Library, completed in 1963, which is the third building to house the main collection of books."
+          ],
+          "candidate_sources": [
+            "triple_fallback"
+          ],
+          "source_counts": {
+            "triple_fallback": 1
+          },
+          "graph_level": "entity",
+          "node_kind": "entity",
+          "schema_role": "entity",
+          "frequency": 1
+        },
+        {
+          "id": "rel__theodore_m_hesburgh_library_houses_main_collection_of_book_main_building_be_14_story_theodore_m_hesburgh_library_complete_in_1963_which_be_third_building_to_house_main_collection_of_book",
+          "name": "houses",
+          "canonical_name": "house",
+          "type": "RELATION",
+          "graph_level": "relation",
+          "node_kind": "relation",
+          "schema_role": "levi_relation",
+          "predicate": "houses",
+          "subject": "Theodore M. Hesburgh Library",
+          "object": "the main collection of books",
+          "source_entity": "theodore_m_hesburgh_library",
+          "target_entity": "main_collection_of_book",
+          "confidence": 0.84,
+          "score": 0.836,
+          "quality_score": 1.0,
+          "final_score": 0.836,
+          "sources": [
+            "spacy_surface_houses"
+          ],
+          "evidence": [
+            "The main building is the 14-story Theodore M. Hesburgh Library, completed in 1963, which is the third building to house the main collection of books."
+          ],
+          "aliases": [
+            "houses"
+          ],
+          "contexts": [
+            "The main building is the 14-story Theodore M. Hesburgh Library, completed in 1963, which is the third building to house the main collection of books."
+          ],
+          "candidate_sources": [
+            "spacy_surface_houses"
+          ],
+          "source_counts": {
+            "spacy_surface_houses": 1
+          }
+        },
+        {
+          "id": "word_of_life_mural",
+          "name": "Word of Life mural",
+          "canonical_name": "word of life mural",
+          "type": "CONCEPT",
+          "type_votes": {
+            "CONCEPT": 0.581
+          },
+          "score": 0.581,
+          "quality_score": 1.0,
+          "aliases": [
+            "Word of Life mural"
+          ],
+          "contexts": [
+            "The front of the library is adorned with the Word of Life mural designed by artist Millard Sheets."
+          ],
+          "candidate_sources": [
+            "triple_fallback"
+          ],
+          "source_counts": {
+            "triple_fallback": 1
+          },
+          "graph_level": "entity",
+          "node_kind": "entity",
+          "schema_role": "entity",
+          "frequency": 1
+        },
+        {
+          "id": "rel__word_of_life_mural_created_by_millard_sheet_front_of_library_be_adorn_with_word_of_life_mural_design_by_artist_millard_sheets",
+          "name": "created_by",
+          "canonical_name": "created_by",
+          "type": "RELATION",
+          "graph_level": "relation",
+          "node_kind": "relation",
+          "schema_role": "levi_relation",
+          "predicate": "created_by",
+          "subject": "Word of Life mural",
+          "object": "Millard Sheets",
+          "source_entity": "word_of_life_mural",
+          "target_entity": "millard_sheet",
+          "confidence": 0.78,
+          "score": 0.581,
+          "quality_score": 1.0,
+          "final_score": 0.581,
+          "sources": [
+            "rebel_openie"
+          ],
+          "evidence": [
+            "The front of the library is adorned with the Word of Life mural designed by artist Millard Sheets.",
+            "This mural is popularly known as \"Touchdown Jesus\" because of the Word of Life mural designed by artist Millard Sheets' proximity to Notre Dame Stadium and Jesus' arms appearing to make the signal for a touchdown."
+          ],
+          "aliases": [
+            "created_by"
+          ],
+          "contexts": [
+            "The front of the library is adorned with the Word of Life mural designed by artist Millard Sheets.",
+            "This mural is popularly known as \"Touchdown Jesus\" because of the Word of Life mural designed by artist Millard Sheets' proximity to Notre Dame Stadium and Jesus' arms appearing to make the signal for a touchdown."
+          ],
+          "candidate_sources": [
+            "rebel_openie"
+          ],
+          "source_counts": {
+            "rebel_openie": 1
+          }
+        },
+        {
+          "id": "topic__theodore_hesburgh_library",
+          "name": "theodore hesburgh library",
+          "canonical_name": "theodore hesburgh library",
+          "type": "TOPIC",
+          "graph_level": "topic",
+          "node_kind": "topic",
+          "schema_role": "concept_topic",
+          "score": 0.97,
+          "quality_score": 1.0,
+          "final_score": 0.97,
+          "aliases": [
+            "theodore hesburgh library"
+          ],
+          "contexts": [],
+          "candidate_sources": [
+            "keybert"
+          ],
+          "source_counts": {
+            "keybert": 1
+          },
+          "type_votes": {
+            "TOPIC": 1.0
+          },
+          "topic_rank": 1
+        },
+        {
+          "id": "topic__notre_dame_stadium",
+          "name": "notre dame stadium",
+          "canonical_name": "notre dame stadium",
+          "type": "TOPIC",
+          "graph_level": "topic",
+          "node_kind": "topic",
+          "schema_role": "concept_topic",
+          "score": 0.94,
+          "quality_score": 1.0,
+          "final_score": 0.94,
+          "aliases": [
+            "notre dame stadium"
+          ],
+          "contexts": [],
+          "candidate_sources": [
+            "keybert"
+          ],
+          "source_counts": {
+            "keybert": 1
+          },
+          "type_votes": {
+            "TOPIC": 1.0
+          },
+          "topic_rank": 2
+        },
+        {
+          "id": "topic__life_mural_design",
+          "name": "life mural designed",
+          "canonical_name": "life mural design",
+          "type": "TOPIC",
+          "graph_level": "topic",
+          "node_kind": "topic",
+          "schema_role": "concept_topic",
+          "score": 0.91,
+          "quality_score": 1.0,
+          "final_score": 0.91,
+          "aliases": [
+            "life mural designed"
+          ],
+          "contexts": [],
+          "candidate_sources": [
+            "keybert"
+          ],
+          "source_counts": {
+            "keybert": 1
+          },
+          "type_votes": {
+            "TOPIC": 1.0
+          },
+          "topic_rank": 3
+        },
+        {
+          "id": "topic__touchdown_jesus_proximity",
+          "name": "touchdown jesus proximity",
+          "canonical_name": "touchdown jesus proximity",
+          "type": "TOPIC",
+          "graph_level": "topic",
+          "node_kind": "topic",
+          "schema_role": "concept_topic",
+          "score": 0.88,
+          "quality_score": 1.0,
+          "final_score": 0.88,
+          "aliases": [
+            "touchdown jesus proximity"
+          ],
+          "contexts": [],
+          "candidate_sources": [
+            "keybert"
+          ],
+          "source_counts": {
+            "keybert": 1
+          },
+          "type_votes": {
+            "TOPIC": 1.0
+          },
+          "topic_rank": 4
+        },
+        {
+          "id": "topic__library_adorn_word",
+          "name": "library adorned word",
+          "canonical_name": "library adorn word",
+          "type": "TOPIC",
+          "graph_level": "topic",
+          "node_kind": "topic",
+          "schema_role": "concept_topic",
+          "score": 0.85,
+          "quality_score": 1.0,
+          "final_score": 0.85,
+          "aliases": [
+            "library adorned word"
+          ],
+          "contexts": [],
+          "candidate_sources": [
+            "keybert"
+          ],
+          "source_counts": {
+            "keybert": 1
+          },
+          "type_votes": {
+            "TOPIC": 1.0
+          },
+          "topic_rank": 5
+        },
+        {
+          "id": "topic__complete_1963_building",
+          "name": "completed 1963 building",
+          "canonical_name": "complete 1963 building",
+          "type": "TOPIC",
+          "graph_level": "topic",
+          "node_kind": "topic",
+          "schema_role": "concept_topic",
+          "score": 0.8200000000000001,
+          "quality_score": 1.0,
+          "final_score": 0.8200000000000001,
+          "aliases": [
+            "completed 1963 building"
+          ],
+          "contexts": [],
+          "candidate_sources": [
+            "keybert"
+          ],
+          "source_counts": {
+            "keybert": 1
+          },
+          "type_votes": {
+            "TOPIC": 1.0
+          },
+          "topic_rank": 6
+        }
+      ],
+      "edges": [
+        {
+          "source": "main_library",
+          "target": "library_system_of_university",
+          "key": "part_of",
+          "predicate": "part of",
+          "weight": 1,
+          "confidence": 0.78,
+          "score": 0.4726666666666666,
+          "sources": [
+            "rebel_openie"
+          ],
+          "evidence": [
+            "The library system of the university is divided between the main library and each of the colleges and schools."
+          ],
+          "negated": false,
+          "modal": false,
+          "modal_source": "",
+          "attribution": false,
+          "attributed": false,
+          "attribution_source": "",
+          "predicate_surface": "part of",
+          "predicate_lemma": "part of",
+          "relation_grounding": {
+            "method": "rebel_openie",
+            "verb_index": -1,
+            "confidence": 0.78
+          },
+          "subject_span": [
+            60,
+            72
+          ],
+          "object_span": [
+            4,
+            36
+          ],
+          "edge_role": "fact_relation",
+          "graph_level": "entity_to_entity",
+          "graph_projection": "direct_compat"
+        },
+        {
+          "source": "main_library",
+          "target": "rel__main_library_part_of_library_system_of_university_library_system_of_university_be_divide_between_main_library_and_each_of_college_and_school",
+          "key": "levi_subject__rel__main_library_part_of_library_system_of_university_library_system_of_university_be_divide_between_main_library_and_each_of_college_and_school",
+          "predicate": "has_relation",
+          "edge_role": "levi_subject",
+          "graph_level": "entity_to_relation",
+          "weight": 1,
+          "confidence": 0.78,
+          "score": 0.4726666666666666,
+          "sources": [
+            "rebel_openie"
+          ],
+          "evidence": [
+            "The library system of the university is divided between the main library and each of the colleges and schools."
+          ]
+        },
+        {
+          "source": "theodore_m_hesburgh_library",
+          "target": "main_collection_of_book",
+          "key": "houses",
+          "predicate": "houses",
+          "weight": 1,
+          "confidence": 0.84,
+          "score": 0.836,
+          "sources": [
+            "spacy_surface_houses"
+          ],
+          "evidence": [
+            "The main building is the 14-story Theodore M. Hesburgh Library, completed in 1963, which is the third building to house the main collection of books."
+          ],
+          "negated": false,
+          "modal": false,
+          "modal_source": "",
+          "attribution": false,
+          "attributed": false,
+          "attribution_source": "",
+          "predicate_surface": "houses",
+          "predicate_lemma": "houses",
+          "relation_grounding": {
+            "method": "surface_pattern",
+            "verb_index": -1,
+            "confidence": 0.84
+          },
+          "subject_span": [
+            34,
+            62
+          ],
+          "object_span": [
+            120,
+            148
+          ],
+          "edge_role": "fact_relation",
+          "graph_level": "entity_to_entity",
+          "graph_projection": "direct_compat"
+        },
+        {
+          "source": "theodore_m_hesburgh_library",
+          "target": "rel__theodore_m_hesburgh_library_houses_main_collection_of_book_main_building_be_14_story_theodore_m_hesburgh_library_complete_in_1963_which_be_third_building_to_house_main_collection_of_book",
+          "key": "levi_subject__rel__theodore_m_hesburgh_library_houses_main_collection_of_book_main_building_be_14_story_theodore_m_hesburgh_library_complete_in_1963_which_be_third_building_to_house_main_collection_of_book",
+          "predicate": "has_relation",
+          "edge_role": "levi_subject",
+          "graph_level": "entity_to_relation",
+          "weight": 1,
+          "confidence": 0.84,
+          "score": 0.836,
+          "sources": [
+            "spacy_surface_houses"
+          ],
+          "evidence": [
+            "The main building is the 14-story Theodore M. Hesburgh Library, completed in 1963, which is the third building to house the main collection of books."
+          ]
+        },
+        {
+          "source": "theodore_m_hesburgh_library",
+          "target": "topic__theodore_hesburgh_library",
+          "key": "belongs_to_topic__topic__theodore_hesburgh_library",
+          "predicate": "belongs_to_topic",
+          "edge_role": "topic_membership",
+          "graph_level": "entity_to_topic",
+          "weight": 0.1,
+          "confidence": 1.0,
+          "score": 0.1,
+          "sources": [
+            "keybert"
+          ],
+          "evidence": []
+        },
+        {
+          "source": "theodore_m_hesburgh_library",
+          "target": "topic__complete_1963_building",
+          "key": "belongs_to_topic__topic__complete_1963_building",
+          "predicate": "belongs_to_topic",
+          "edge_role": "topic_membership",
+          "graph_level": "entity_to_topic",
+          "weight": 0.1,
+          "confidence": 1.0,
+          "score": 0.1,
+          "sources": [
+            "keybert"
+          ],
+          "evidence": []
+        },
+        {
+          "source": "millard_sheet",
+          "target": "topic__notre_dame_stadium",
+          "key": "belongs_to_topic__topic__notre_dame_stadium",
+          "predicate": "belongs_to_topic",
+          "edge_role": "topic_membership",
+          "graph_level": "entity_to_topic",
+          "weight": 0.1,
+          "confidence": 1.0,
+          "score": 0.1,
+          "sources": [
+            "keybert"
+          ],
+          "evidence": []
+        },
+        {
+          "source": "millard_sheet",
+          "target": "topic__life_mural_design",
+          "key": "belongs_to_topic__topic__life_mural_design",
+          "predicate": "belongs_to_topic",
+          "edge_role": "topic_membership",
+          "graph_level": "entity_to_topic",
+          "weight": 0.1,
+          "confidence": 1.0,
+          "score": 0.1,
+          "sources": [
+            "keybert"
+          ],
+          "evidence": []
+        },
+        {
+          "source": "millard_sheet",
+          "target": "topic__touchdown_jesus_proximity",
+          "key": "belongs_to_topic__topic__touchdown_jesus_proximity",
+          "predicate": "belongs_to_topic",
+          "edge_role": "topic_membership",
+          "graph_level": "entity_to_topic",
+          "weight": 0.1,
+          "confidence": 1.0,
+          "score": 0.1,
+          "sources": [
+            "keybert"
+          ],
+          "evidence": []
+        },
+        {
+          "source": "millard_sheet",
+          "target": "topic__library_adorn_word",
+          "key": "belongs_to_topic__topic__library_adorn_word",
+          "predicate": "belongs_to_topic",
+          "edge_role": "topic_membership",
+          "graph_level": "entity_to_topic",
+          "weight": 0.1,
+          "confidence": 1.0,
+          "score": 0.1,
+          "sources": [
+            "keybert"
+          ],
+          "evidence": []
+        },
+        {
+          "source": "library_system_of_university",
+          "target": "main_library",
+          "key": "divided_between",
+          "predicate": "divided_between",
+          "weight": 1,
+          "confidence": 0.82,
+          "score": 0.8121666666666666,
+          "sources": [
+            "spacy_surface_divided_between"
+          ],
+          "evidence": [
+            "The library system of the university is divided between the main library and each of the colleges and schools."
+          ],
+          "negated": false,
+          "modal": false,
+          "modal_source": "",
+          "attribution": false,
+          "attributed": false,
+          "attribution_source": "",
+          "predicate_surface": "divided_between",
+          "predicate_lemma": "divided between",
+          "relation_grounding": {
+            "method": "surface_pattern",
+            "verb_index": -1,
+            "confidence": 0.82
+          },
+          "subject_span": [
+            0,
+            36
+          ],
+          "object_span": [
+            56,
+            109
+          ],
+          "edge_role": "fact_relation",
+          "graph_level": "entity_to_entity",
+          "graph_projection": "direct_compat"
+        },
+        {
+          "source": "library_system_of_university",
+          "target": "rel__library_system_of_university_divided_between_main_library_library_system_of_university_be_divide_between_main_library_and_each_of_college_and_school",
+          "key": "levi_subject__rel__library_system_of_university_divided_between_main_library_library_system_of_university_be_divide_between_main_library_and_each_of_college_and_school",
+          "predicate": "has_relation",
+          "edge_role": "levi_subject",
+          "graph_level": "entity_to_relation",
+          "weight": 1,
+          "confidence": 0.82,
+          "score": 0.8121666666666666,
+          "sources": [
+            "spacy_surface_divided_between"
+          ],
+          "evidence": [
+            "The library system of the university is divided between the main library and each of the colleges and schools."
+          ]
+        },
+        {
+          "source": "rel__main_library_part_of_library_system_of_university_library_system_of_university_be_divide_between_main_library_and_each_of_college_and_school",
+          "target": "library_system_of_university",
+          "key": "levi_object__rel__main_library_part_of_library_system_of_university_library_system_of_university_be_divide_between_main_library_and_each_of_college_and_school",
+          "predicate": "relation_object",
+          "edge_role": "levi_object",
+          "graph_level": "relation_to_entity",
+          "weight": 1,
+          "confidence": 0.78,
+          "score": 0.4726666666666666,
+          "sources": [
+            "rebel_openie"
+          ],
+          "evidence": [
+            "The library system of the university is divided between the main library and each of the colleges and schools."
+          ]
+        },
+        {
+          "source": "rel__library_system_of_university_divided_between_main_library_library_system_of_university_be_divide_between_main_library_and_each_of_college_and_school",
+          "target": "main_library",
+          "key": "levi_object__rel__library_system_of_university_divided_between_main_library_library_system_of_university_be_divide_between_main_library_and_each_of_college_and_school",
+          "predicate": "relation_object",
+          "edge_role": "levi_object",
+          "graph_level": "relation_to_entity",
+          "weight": 1,
+          "confidence": 0.82,
+          "score": 0.8121666666666666,
+          "sources": [
+            "spacy_surface_divided_between"
+          ],
+          "evidence": [
+            "The library system of the university is divided between the main library and each of the colleges and schools."
+          ]
+        },
+        {
+          "source": "main_collection_of_book",
+          "target": "topic__theodore_hesburgh_library",
+          "key": "belongs_to_topic__topic__theodore_hesburgh_library",
+          "predicate": "belongs_to_topic",
+          "edge_role": "topic_membership",
+          "graph_level": "entity_to_topic",
+          "weight": 0.1,
+          "confidence": 1.0,
+          "score": 0.1,
+          "sources": [
+            "keybert"
+          ],
+          "evidence": []
+        },
+        {
+          "source": "main_collection_of_book",
+          "target": "topic__complete_1963_building",
+          "key": "belongs_to_topic__topic__complete_1963_building",
+          "predicate": "belongs_to_topic",
+          "edge_role": "topic_membership",
+          "graph_level": "entity_to_topic",
+          "weight": 0.1,
+          "confidence": 1.0,
+          "score": 0.1,
+          "sources": [
+            "keybert"
+          ],
+          "evidence": []
+        },
+        {
+          "source": "rel__theodore_m_hesburgh_library_houses_main_collection_of_book_main_building_be_14_story_theodore_m_hesburgh_library_complete_in_1963_which_be_third_building_to_house_main_collection_of_book",
+          "target": "main_collection_of_book",
+          "key": "levi_object__rel__theodore_m_hesburgh_library_houses_main_collection_of_book_main_building_be_14_story_theodore_m_hesburgh_library_complete_in_1963_which_be_third_building_to_house_main_collection_of_book",
+          "predicate": "relation_object",
+          "edge_role": "levi_object",
+          "graph_level": "relation_to_entity",
+          "weight": 1,
+          "confidence": 0.84,
+          "score": 0.836,
+          "sources": [
+            "spacy_surface_houses"
+          ],
+          "evidence": [
+            "The main building is the 14-story Theodore M. Hesburgh Library, completed in 1963, which is the third building to house the main collection of books."
+          ]
+        },
+        {
+          "source": "word_of_life_mural",
+          "target": "millard_sheet",
+          "key": "created_by",
+          "predicate": "created_by",
+          "weight": 1,
+          "confidence": 0.78,
+          "score": 0.581,
+          "sources": [
+            "rebel_openie"
+          ],
+          "evidence": [
+            "The front of the library is adorned with the Word of Life mural designed by artist Millard Sheets.",
+            "This mural is popularly known as \"Touchdown Jesus\" because of the Word of Life mural designed by artist Millard Sheets' proximity to Notre Dame Stadium and Jesus' arms appearing to make the signal for a touchdown."
+          ],
+          "negated": false,
+          "modal": false,
+          "modal_source": "",
+          "attribution": false,
+          "attributed": false,
+          "attribution_source": "",
+          "predicate_surface": "creator",
+          "predicate_lemma": "creator",
+          "relation_grounding": {
+            "method": "rebel_openie",
+            "verb_index": -1,
+            "confidence": 0.78
+          },
+          "subject_span": [
+            45,
+            63
+          ],
+          "object_span": [
+            83,
+            97
+          ],
+          "edge_role": "fact_relation",
+          "graph_level": "entity_to_entity",
+          "graph_projection": "direct_compat"
+        },
+        {
+          "source": "word_of_life_mural",
+          "target": "rel__word_of_life_mural_created_by_millard_sheet_front_of_library_be_adorn_with_word_of_life_mural_design_by_artist_millard_sheets",
+          "key": "levi_subject__rel__word_of_life_mural_created_by_millard_sheet_front_of_library_be_adorn_with_word_of_life_mural_design_by_artist_millard_sheets",
+          "predicate": "has_relation",
+          "edge_role": "levi_subject",
+          "graph_level": "entity_to_relation",
+          "weight": 1,
+          "confidence": 0.78,
+          "score": 0.581,
+          "sources": [
+            "rebel_openie"
+          ],
+          "evidence": [
+            "The front of the library is adorned with the Word of Life mural designed by artist Millard Sheets.",
+            "This mural is popularly known as \"Touchdown Jesus\" because of the Word of Life mural designed by artist Millard Sheets' proximity to Notre Dame Stadium and Jesus' arms appearing to make the signal for a touchdown."
+          ]
+        },
+        {
+          "source": "word_of_life_mural",
+          "target": "topic__life_mural_design",
+          "key": "belongs_to_topic__topic__life_mural_design",
+          "predicate": "belongs_to_topic",
+          "edge_role": "topic_membership",
+          "graph_level": "entity_to_topic",
+          "weight": 0.1,
+          "confidence": 1.0,
+          "score": 0.1,
+          "sources": [
+            "keybert"
+          ],
+          "evidence": []
+        },
+        {
+          "source": "word_of_life_mural",
+          "target": "topic__library_adorn_word",
+          "key": "belongs_to_topic__topic__library_adorn_word",
+          "predicate": "belongs_to_topic",
+          "edge_role": "topic_membership",
+          "graph_level": "entity_to_topic",
+          "weight": 0.1,
+          "confidence": 1.0,
+          "score": 0.1,
+          "sources": [
+            "keybert"
+          ],
+          "evidence": []
+        },
+        {
+          "source": "rel__word_of_life_mural_created_by_millard_sheet_front_of_library_be_adorn_with_word_of_life_mural_design_by_artist_millard_sheets",
+          "target": "millard_sheet",
+          "key": "levi_object__rel__word_of_life_mural_created_by_millard_sheet_front_of_library_be_adorn_with_word_of_life_mural_design_by_artist_millard_sheets",
+          "predicate": "relation_object",
+          "edge_role": "levi_object",
+          "graph_level": "relation_to_entity",
+          "weight": 1,
+          "confidence": 0.78,
+          "score": 0.581,
+          "sources": [
+            "rebel_openie"
+          ],
+          "evidence": [
+            "The front of the library is adorned with the Word of Life mural designed by artist Millard Sheets.",
+            "This mural is popularly known as \"Touchdown Jesus\" because of the Word of Life mural designed by artist Millard Sheets' proximity to Notre Dame Stadium and Jesus' arms appearing to make the signal for a touchdown."
+          ]
+        },
+        {
+          "source": "theodore_m_hesburgh_library",
+          "target": "",
+          "key": "completed_in",
+          "predicate": "completed_in",
+          "object": "1963",
+          "object_type": "DATE_TIME",
+          "literal_value_type": "DATE_TIME",
+          "weight": 1,
+          "confidence": 0.78,
+          "score": 0.8085000000000001,
+          "sources": [
+            "rebel_openie"
+          ],
+          "evidence": [
+            "The main building is the 14-story Theodore M. Hesburgh Library, completed in 1963, which is the third building to house the main collection of books."
+          ],
+          "negated": false,
+          "modal": false,
+          "modal_source": "",
+          "attribution": false,
+          "attributed": false,
+          "attribution_source": "",
+          "predicate_surface": "inception",
+          "predicate_lemma": "inception",
+          "relation_grounding": {
+            "method": "rebel_openie",
+            "verb_index": -1,
+            "confidence": 0.78
+          },
+          "subject_span": [
+            34,
+            62
+          ],
+          "object_span": [
+            77,
+            81
+          ],
+          "literal": true,
+          "edge_role": "literal",
+          "graph_level": "entity_to_literal"
+        }
+      ]
+    },
+    "graph_quality": {
+      "quality_score": 0.6533,
+      "node_count": 16,
+      "entity_node_count": 6,
+      "edge_count": 5,
+      "fact_edge_count": 5,
+      "literal_edge_count": 1,
+      "component_count": 3,
+      "fact_component_count": 3,
+      "largest_component_ratio": 0.4375,
+      "fact_largest_component_ratio": 0.3333,
+      "isolated_node_count": 0,
+      "fact_isolated_entity_count": 0,
+      "typed_node_ratio": 0.8125,
+      "entity_typed_node_ratio": 0.5,
+      "low_score_edge_count": 1,
+      "suspicious_relation_count": 0,
+      "endpoint_grounded_ratio": 1.0,
+      "relation_evidence_supported_ratio": 0.8,
+      "mean_edge_score": 0.7021,
+      "type_distribution": {
+        "CONCEPT": 3,
+        "FAC": 2,
+        "PERSON": 1,
+        "RELATION": 4,
+        "TOPIC": 6
+      },
+      "entity_type_distribution": {
+        "CONCEPT": 3,
+        "FAC": 2,
+        "PERSON": 1
+      },
+      "node_level_distribution": {
+        "entity": 6,
+        "relation": 4,
+        "topic": 6
+      },
+      "edge_role_distribution": {
+        "fact_relation": 4,
+        "levi_object": 4,
+        "levi_subject": 4,
+        "literal": 1,
+        "topic_membership": 10
+      },
+      "relation_distribution": {
+        "completed_in": 1,
+        "created_by": 1,
+        "divided_between": 1,
+        "houses": 1,
+        "part of": 1
+      }
+    },
+    "mcqs": [
+      {
+        "question": "When was the Theodore M. Hesburgh Library completed?",
+        "options": {
+          "A": "1953",
+          "B": "1958",
+          "C": "1973",
+          "D": "1963"
+        },
+        "correct_option": "D",
+        "anchor": "1963",
+        "anchor_ner": "DATE",
+        "anchor_fine_type": "DATE_TIME",
+        "expected_answer_type": "DATE_TIME",
+        "effective_answer_type": "DATE_TIME",
+        "domain": "university library",
+        "evidence": "The main building is the 14-story Theodore M. Hesburgh Library, completed in 1963, which is the third building to house the main collection of books.",
+        "edge_score": 0.8085,
+        "focus_score": 0.5076,
+        "centrality_score": 1.0,
+        "keyword_overlap": 0.6667,
+        "focus_penalty": 0.18,
+        "focus_keyphrases": [
+          "theodore hesburgh library",
+          "notre dame stadium",
+          "life mural designed",
+          "touchdown jesus proximity",
+          "library adorned word",
+          "completed 1963 building",
+          "house main collection",
+          "university divided main",
+          "millard sheets",
+          "arms appearing",
+          "story",
+          "make signal"
+        ],
+        "question_source": "qwen",
+        "qwen_failure_reason": "",
+        "distractor_metadata": [
+          {
+            "text": "1958",
+            "source": "date_offset",
+            "answer_similarity": 0.7288,
+            "question_fit_similarity": 0.9451,
+            "cross_encoder_score": 0.8899,
+            "evidence_similarity": 0.1946,
+            "overlap_penalty": 0.0,
+            "fluency_prior": 0.0,
+            "score": 0.8092
+          },
+          {
+            "text": "1953",
+            "source": "date_offset",
+            "answer_similarity": 0.4985,
+            "question_fit_similarity": 0.922,
+            "cross_encoder_score": 0.95,
+            "evidence_similarity": 0.2011,
+            "overlap_penalty": 0.0,
+            "fluency_prior": 0.0,
+            "score": 0.7525
+          },
+          {
+            "text": "1973",
+            "source": "date_offset",
+            "answer_similarity": 0.631,
+            "question_fit_similarity": 0.9366,
+            "cross_encoder_score": 0.6266,
+            "evidence_similarity": 0.1608,
+            "overlap_penalty": 0.0,
+            "fluency_prior": 0.0,
+            "score": 0.6572
+          }
+        ]
+      }
+    ],
+    "skipped": [
+      {
+        "edge": {
+          "subject": "Theodore M. Hesburgh Library",
+          "subject_type": "FAC",
+          "subject_aliases": [
+            "Theodore M. Hesburgh Library"
+          ],
+          "predicate": "houses",
+          "object": "the main collection of books",
+          "object_type": "CONCEPT",
+          "evidence": "The main building is the 14-story Theodore M. Hesburgh Library, completed in 1963, which is the third building to house the main collection of books.",
+          "sources": [
+            "spacy_surface_houses"
+          ],
+          "negated": false,
+          "modal": false,
+          "modal_source": "",
+          "attribution": false,
+          "attributed": false,
+          "attribution_source": "",
+          "predicate_surface": "houses",
+          "predicate_lemma": "houses",
+          "relation_grounding": {
+            "method": "surface_pattern",
+            "verb_index": -1,
+            "confidence": 0.84
+          },
+          "subject_span": [
+            34,
+            62
+          ],
+          "object_span": [
+            120,
+            148
+          ],
+          "score": 0.836,
+          "focus_score": 0.6638,
+          "edge_quality": 0.836,
+          "source_agreement": 0.0,
+          "centrality_score": 0.75,
+          "keyword_overlap": 0.6667,
+          "focus_penalty": 0.0,
+          "focus_keyphrases": [
+            "theodore hesburgh library",
+            "notre dame stadium",
+            "life mural designed",
+            "touchdown jesus proximity",
+            "library adorned word",
+            "completed 1963 building",
+            "house main collection",
+            "university divided main",
+            "millard sheets",
+            "arms appearing",
+            "story",
+            "make signal"
+          ]
+        },
+        "stage": "distractor_count",
+        "reason": "Khong du 3 distractor hop le de tao 4 lua chon."
+      },
+      {
+        "edge": {
+          "subject": "library system of the university",
+          "subject_type": "CONCEPT",
+          "subject_aliases": [
+            "library system of the university"
+          ],
+          "predicate": "divided_between",
+          "object": "main library",
+          "object_type": "FAC",
+          "evidence": "The library system of the university is divided between the main library and each of the colleges and schools.",
+          "sources": [
+            "spacy_surface_divided_between"
+          ],
+          "negated": false,
+          "modal": false,
+          "modal_source": "",
+          "attribution": false,
+          "attributed": false,
+          "attribution_source": "",
+          "predicate_surface": "divided_between",
+          "predicate_lemma": "divided between",
+          "relation_grounding": {
+            "method": "surface_pattern",
+            "verb_index": -1,
+            "confidence": 0.82
+          },
+          "subject_span": [
+            0,
+            36
+          ],
+          "object_span": [
+            56,
+            109
+          ],
+          "score": 0.8122,
+          "focus_score": 0.5894,
+          "edge_quality": 0.8122,
+          "source_agreement": 0.0,
+          "centrality_score": 1.0,
+          "keyword_overlap": 0.1667,
+          "focus_penalty": 0.0,
+          "focus_keyphrases": [
+            "theodore hesburgh library",
+            "notre dame stadium",
+            "life mural designed",
+            "touchdown jesus proximity",
+            "library adorned word",
+            "completed 1963 building",
+            "house main collection",
+            "university divided main",
+            "millard sheets",
+            "arms appearing",
+            "story",
+            "make signal"
+          ]
+        },
+        "stage": "distractor_count",
+        "reason": "Khong du 3 distractor hop le de tao 4 lua chon."
+      },
+      {
+        "edge": {
+          "subject": "Word of Life mural",
+          "subject_type": "CONCEPT",
+          "subject_aliases": [
+            "Word of Life mural"
+          ],
+          "predicate": "created_by",
+          "object": "Millard Sheets",
+          "object_type": "PERSON",
+          "evidence": "The front of the library is adorned with the Word of Life mural designed by artist Millard Sheets.",
+          "sources": [
+            "rebel_openie"
+          ],
+          "negated": false,
+          "modal": false,
+          "modal_source": "",
+          "attribution": false,
+          "attributed": false,
+          "attribution_source": "",
+          "predicate_surface": "creator",
+          "predicate_lemma": "creator",
+          "relation_grounding": {
+            "method": "rebel_openie",
+            "verb_index": -1,
+            "confidence": 0.78
+          },
+          "subject_span": [
+            45,
+            63
+          ],
+          "object_span": [
+            83,
+            97
+          ],
+          "score": 0.581,
+          "focus_score": 0.4655,
+          "edge_quality": 0.581,
+          "source_agreement": 0.0,
+          "centrality_score": 0.5,
+          "keyword_overlap": 0.5,
+          "focus_penalty": 0.0,
+          "focus_keyphrases": [
+            "theodore hesburgh library",
+            "notre dame stadium",
+            "life mural designed",
+            "touchdown jesus proximity",
+            "library adorned word",
+            "completed 1963 building",
+            "house main collection",
+            "university divided main",
+            "millard sheets",
+            "arms appearing",
+            "story",
+            "make signal"
+          ]
+        },
+        "stage": "distractor_count",
+        "reason": "Khong du 3 distractor hop le de tao 4 lua chon."
+      },
+      {
+        "edge": {
+          "subject": "main library",
+          "subject_type": "FAC",
+          "subject_aliases": [
+            "main library"
+          ],
+          "predicate": "part of",
+          "object": "library system of the university",
+          "object_type": "CONCEPT",
+          "evidence": "The library system of the university is divided between the main library and each of the colleges and schools.",
+          "sources": [
+            "rebel_openie"
+          ],
+          "negated": false,
+          "modal": false,
+          "modal_source": "",
+          "attribution": false,
+          "attributed": false,
+          "attribution_source": "",
+          "predicate_surface": "part of",
+          "predicate_lemma": "part of",
+          "relation_grounding": {
+            "method": "rebel_openie",
+            "verb_index": -1,
+            "confidence": 0.78
+          },
+          "subject_span": [
+            60,
+            72
+          ],
+          "object_span": [
+            4,
+            36
+          ],
+          "score": 0.4727,
+          "focus_score": 0.4197,
+          "edge_quality": 0.4727,
+          "source_agreement": 0.0,
+          "centrality_score": 1.0,
+          "keyword_overlap": 0.1667,
+          "focus_penalty": 0.0,
+          "focus_keyphrases": [
+            "theodore hesburgh library",
+            "notre dame stadium",
+            "life mural designed",
+            "touchdown jesus proximity",
+            "library adorned word",
+            "completed 1963 building",
+            "house main collection",
+            "university divided main",
+            "millard sheets",
+            "arms appearing",
+            "story",
+            "make signal"
+          ]
+        },
+        "stage": "distractor_count",
+        "reason": "Khong du 3 distractor hop le de tao 4 lua chon."
+      }
+    ],
+    "diagnostics": [
+      {
+        "question_data": {
+          "question": "Who houses the main collection of books?",
+          "anchor": "Theodore M. Hesburgh Library",
+          "anchor_ner": "PERSON",
+          "domain": "university library",
+          "anchor_fine_type": "PERSON",
+          "anchor_aliases": [
+            "Theodore M. Hesburgh Library"
+          ],
+          "evidence": "The main building is the 14-story Theodore M. Hesburgh Library, completed in 1963, which is the third building to house the main collection of books.",
+          "edge_score": 0.836,
+          "expected_answer_type": "PERSON",
+          "question_source": "qwen",
+          "focus_score": 0.6638,
+          "centrality_score": 0.75,
+          "keyword_overlap": 0.6667,
+          "focus_penalty": 0.0,
+          "focus_keyphrases": [
+            "theodore hesburgh library",
+            "notre dame stadium",
+            "life mural designed",
+            "touchdown jesus proximity",
+            "library adorned word",
+            "completed 1963 building",
+            "house main collection",
+            "university divided main",
+            "millard sheets",
+            "arms appearing",
+            "story",
+            "make signal"
+          ]
+        },
+        "candidates": [
+          {
+            "text": "Millard Sheets",
+            "source": "graph",
+            "answer_similarity": 0.1951,
+            "question_fit_similarity": 0.7151,
+            "cross_encoder_score": 0.5,
+            "evidence_similarity": 0.0541,
+            "overlap_penalty": 0.0,
+            "fluency_prior": 0.02,
+            "score": 0.3764
+          }
+        ],
+        "emergency_candidates": [
+          {
+            "text": "Harvard University Library",
+            "source": "qwen_emergency"
+          },
+          {
+            "text": "Massachusetts Institute of Technology (MIT) Stata Center",
+            "source": "qwen_emergency"
+          },
+          {
+            "text": "Stanford University Main Library",
+            "source": "qwen_emergency"
+          },
+          {
+            "text": "University of California Berkeley Doe Library",
+            "source": "qwen_emergency"
+          },
+          {
+            "text": "Princeton University Fine Hall",
+            "source": "qwen_emergency"
+          },
+          {
+            "text": "Yale University Sterling Memorial Library",
+            "source": "qwen_emergency"
+          },
+          {
+            "text": "Columbia University Butler Library",
+            "source": "qwen_emergency"
+          }
+        ],
+        "used_emergency_fallback": true,
+        "option_count": 2,
+        "focus_score": 0.6638,
+        "keyword_overlap": 0.6667,
+        "centrality_score": 0.75
+      },
+      {
+        "question_data": {
+          "question": "What is the described fact divided between?",
+          "anchor": "main library",
+          "anchor_ner": "FAC",
+          "anchor_fine_type": "FACILITY",
+          "anchor_aliases": [],
+          "evidence": "The library system of the university is divided between the main library and each of the colleges and schools.",
+          "edge_score": 0.8122,
+          "expected_answer_type": null,
+          "domain": "main library",
+          "question_source": "template_fallback",
+          "qwen_failure_reason": "Cau hoi ro ri truc tiep token cua anchor.",
+          "focus_score": 0.5894,
+          "centrality_score": 1.0,
+          "keyword_overlap": 0.1667,
+          "focus_penalty": 0.0,
+          "focus_keyphrases": [
+            "theodore hesburgh library",
+            "notre dame stadium",
+            "life mural designed",
+            "touchdown jesus proximity",
+            "library adorned word",
+            "completed 1963 building",
+            "house main collection",
+            "university divided main",
+            "millard sheets",
+            "arms appearing",
+            "story",
+            "make signal"
+          ]
+        },
+        "candidates": [
+          {
+            "text": "academic center",
+            "source": "qwen_emergency",
+            "answer_similarity": 0.3778,
+            "question_fit_similarity": 0.7265,
+            "cross_encoder_score": 0.95,
+            "evidence_similarity": 0.3754,
+            "overlap_penalty": 0.0,
+            "fluency_prior": -0.03,
+            "score": 0.6281
+          }
+        ],
+        "emergency_candidates": [
+          {
+            "text": "academic center",
+            "source": "qwen_emergency"
+          },
+          {
+            "text": "student union",
+            "source": "qwen_emergency"
+          },
+          {
+            "text": "research institute",
+            "source": "qwen_emergency"
+          },
+          {
+            "text": "cultural center",
+            "source": "qwen_emergency"
+          },
+          {
+            "text": "athletic facility",
+            "source": "qwen_emergency"
+          },
+          {
+            "text": "science park",
+            "source": "qwen_emergency"
+          },
+          {
+            "text": "technology hub",
+            "source": "qwen_emergency"
+          }
+        ],
+        "used_emergency_fallback": true,
+        "option_count": 2,
+        "focus_score": 0.5894,
+        "keyword_overlap": 0.1667,
+        "centrality_score": 1.0
+      },
+      {
+        "question_data": {
+          "question": "When was the Theodore M. Hesburgh Library completed?",
+          "anchor": "1963",
+          "anchor_ner": "DATE",
+          "domain": "university library",
+          "anchor_fine_type": "DATE_TIME",
+          "anchor_aliases": [],
+          "evidence": "The main building is the 14-story Theodore M. Hesburgh Library, completed in 1963, which is the third building to house the main collection of books.",
+          "edge_score": 0.8085,
+          "expected_answer_type": "DATE_TIME",
+          "question_source": "qwen",
+          "focus_score": 0.5076,
+          "centrality_score": 1.0,
+          "keyword_overlap": 0.6667,
+          "focus_penalty": 0.18,
+          "focus_keyphrases": [
+            "theodore hesburgh library",
+            "notre dame stadium",
+            "life mural designed",
+            "touchdown jesus proximity",
+            "library adorned word",
+            "completed 1963 building",
+            "house main collection",
+            "university divided main",
+            "millard sheets",
+            "arms appearing",
+            "story",
+            "make signal"
+          ]
+        },
+        "candidates": [
+          {
+            "text": "1958",
+            "source": "date_offset",
+            "answer_similarity": 0.7288,
+            "question_fit_similarity": 0.9451,
+            "cross_encoder_score": 0.8899,
+            "evidence_similarity": 0.1946,
+            "overlap_penalty": 0.0,
+            "fluency_prior": 0.0,
+            "score": 0.8092
+          },
+          {
+            "text": "1953",
+            "source": "date_offset",
+            "answer_similarity": 0.4985,
+            "question_fit_similarity": 0.922,
+            "cross_encoder_score": 0.95,
+            "evidence_similarity": 0.2011,
+            "overlap_penalty": 0.0,
+            "fluency_prior": 0.0,
+            "score": 0.7525
+          },
+          {
+            "text": "1973",
+            "source": "date_offset",
+            "answer_similarity": 0.631,
+            "question_fit_similarity": 0.9366,
+            "cross_encoder_score": 0.6266,
+            "evidence_similarity": 0.1608,
+            "overlap_penalty": 0.0,
+            "fluency_prior": 0.0,
+            "score": 0.6572
+          }
+        ],
+        "emergency_candidates": [],
+        "used_emergency_fallback": false,
+        "option_count": 4,
+        "focus_score": 0.5076,
+        "keyword_overlap": 0.6667,
+        "centrality_score": 1.0
+      },
+      {
+        "question_data": {
+          "question": "Who created the Word of Life mural at Theodore Hesburgh Library?",
+          "anchor": "Millard Sheets",
+          "anchor_ner": "PERSON",
+          "domain": "Notre Dame University",
+          "anchor_fine_type": "PERSON",
+          "anchor_aliases": [],
+          "evidence": "The front of the library is adorned with the Word of Life mural designed by artist Millard Sheets.",
+          "edge_score": 0.581,
+          "expected_answer_type": "PERSON",
+          "question_source": "qwen",
+          "focus_score": 0.4655,
+          "centrality_score": 0.5,
+          "keyword_overlap": 0.5,
+          "focus_penalty": 0.0,
+          "focus_keyphrases": [
+            "theodore hesburgh library",
+            "notre dame stadium",
+            "life mural designed",
+            "touchdown jesus proximity",
+            "library adorned word",
+            "completed 1963 building",
+            "house main collection",
+            "university divided main",
+            "millard sheets",
+            "arms appearing",
+            "story",
+            "make signal"
+          ]
+        },
+        "candidates": [
+          {
+            "text": "Theodore M. Hesburgh Library",
+            "source": "graph",
+            "answer_similarity": 0.1951,
+            "question_fit_similarity": 0.8911,
+            "cross_encoder_score": 0.95,
+            "evidence_similarity": 0.3587,
+            "overlap_penalty": 0.0,
+            "fluency_prior": 0.02,
+            "score": 0.5848
+          },
+          {
+            "text": "William J. Cahill",
+            "source": "qwen_emergency",
+            "answer_similarity": 0.1878,
+            "question_fit_similarity": 0.8699,
+            "cross_encoder_score": 0.1997,
+            "evidence_similarity": 0.0946,
+            "overlap_penalty": 0.0,
+            "fluency_prior": 0.02,
+            "score": 0.3052
+          }
+        ],
+        "emergency_candidates": [
+          {
+            "text": "Robert N. Miller",
+            "source": "qwen_emergency"
+          },
+          {
+            "text": "John C. Stoodley",
+            "source": "qwen_emergency"
+          },
+          {
+            "text": "James E. Beattie",
+            "source": "qwen_emergency"
+          },
+          {
+            "text": "William J. Cahill",
+            "source": "qwen_emergency"
+          },
+          {
+            "text": "Thomas J. O'Hare",
+            "source": "qwen_emergency"
+          }
+        ],
+        "used_emergency_fallback": true,
+        "option_count": 3,
+        "focus_score": 0.4655,
+        "keyword_overlap": 0.5,
+        "centrality_score": 0.5
+      },
+      {
+        "question_data": {
+          "question": "What is part of the described fact?",
+          "anchor": "main library",
+          "anchor_ner": "FAC",
+          "anchor_fine_type": "FACILITY",
+          "anchor_aliases": [
+            "main library"
+          ],
+          "evidence": "The library system of the university is divided between the main library and each of the colleges and schools.",
+          "edge_score": 0.4727,
+          "expected_answer_type": null,
+          "domain": "library system of university",
+          "question_source": "template_fallback",
+          "qwen_failure_reason": "Cau hoi ro ri truc tiep token cua anchor.",
+          "focus_score": 0.4197,
+          "centrality_score": 1.0,
+          "keyword_overlap": 0.1667,
+          "focus_penalty": 0.0,
+          "focus_keyphrases": [
+            "theodore hesburgh library",
+            "notre dame stadium",
+            "life mural designed",
+            "touchdown jesus proximity",
+            "library adorned word",
+            "completed 1963 building",
+            "house main collection",
+            "university divided main",
+            "millard sheets",
+            "arms appearing",
+            "story",
+            "make signal"
+          ]
+        },
+        "candidates": [
+          {
+            "text": "reading room",
+            "source": "qwen",
+            "answer_similarity": 0.3764,
+            "question_fit_similarity": 0.709,
+            "cross_encoder_score": 0.95,
+            "evidence_similarity": 0.2975,
+            "overlap_penalty": 0.0,
+            "fluency_prior": -0.07,
+            "score": 0.5945
+          },
+          {
+            "text": "academic center",
+            "source": "qwen_emergency",
+            "answer_similarity": 0.3778,
+            "question_fit_similarity": 0.7313,
+            "cross_encoder_score": 0.8711,
+            "evidence_similarity": 0.3754,
+            "overlap_penalty": 0.0,
+            "fluency_prior": -0.03,
+            "score": 0.5932
+          }
+        ],
+        "emergency_candidates": [
+          {
+            "text": "academic center",
+            "source": "qwen_emergency"
+          },
+          {
+            "text": "research institute",
+            "source": "qwen_emergency"
+          },
+          {
+            "text": "student union building",
+            "source": "qwen_emergency"
+          },
+          {
+            "text": "computer lab",
+            "source": "qwen_emergency"
+          },
+          {
+            "text": "conference hall",
+            "source": "qwen_emergency"
+          },
+          {
+            "text": "archives",
+            "source": "qwen_emergency"
+          },
+          {
+            "text": "bookstore",
+            "source": "qwen_emergency"
+          }
+        ],
+        "used_emergency_fallback": true,
+        "option_count": 3,
+        "focus_score": 0.4197,
+        "keyword_overlap": 0.1667,
+        "centrality_score": 1.0
+      }
+    ],
+    "text": "The library system of the university is divided between the main library and each of the colleges and schools. The main building is the 14-story Theodore M. Hesburgh Library, completed in 1963, which is the third building to house the main collection of books. The front of the library is adorned with the Word of Life mural designed by artist Millard Sheets. This mural is popularly known as \"Touchdown Jesus\" because of its proximity to Notre Dame Stadium and Jesus' arms appearing to make the signal for a touchdown.",
+    "text_id": 0,
+    "source": "manual",
+    "squad_index": -1,
+    "title": "local_aux_cpu_qwen_gpu"
+  }
+]
