@@ -47,6 +47,11 @@ TAXONOMY_EVIDENCE_PATTERNS = [
 PHYSICAL_PART_OF_PATTERNS = [
     r"\b(?:the\s+)?(?:front|roof|side|back|rear|top|bottom|base|facade|entrance|interior|exterior|wall|walls|door|doors|window|windows|floor|floors|ceiling|corner|wing|section|part)\s+of\b",
 ]
+CONJUNCTION_BOUND_PATTERNS = [
+    r"\bdivided\s+between\b",
+    r"\bcomposed\s+of\b",
+    r"\bboth\b",
+]
 
 def _canonical_in(text, values):
     from . import graph_builder as gb
@@ -81,6 +86,56 @@ def _contains_physical_part_reference(text):
 
     key = gb.normalize_space(text).casefold()
     return bool(key and any(gb.re.search(pattern, key) for pattern in PHYSICAL_PART_OF_PATTERNS))
+
+
+def _conjunction_bound_object_phrase(evidence):
+    from . import graph_builder as gb
+
+    evidence = str(evidence or "")
+    text = gb.normalize_space(evidence)
+    if not text:
+        return None
+
+    for pattern in (r"\bdivided\s+between\b", r"\bcomposed\s+of\b"):
+        match = gb.re.search(pattern, text, flags=gb.re.IGNORECASE)
+        if not match:
+            continue
+        tail = text[match.end():].strip(" .,:;")
+        if not tail:
+            return None
+        phrase = gb.re.split(r"\s*(?:[.;!?]|\s+-\s+)\s*", tail, maxsplit=1)[0].strip(" .,:;")
+        if phrase and ("," in phrase or gb.re.search(r"\b(?:and|or)\b", phrase, flags=gb.re.IGNORECASE)):
+            return phrase
+
+    match = gb.re.search(r"\bboth\b.+?\band\b.+", text, flags=gb.re.IGNORECASE)
+    if match:
+        phrase = gb.re.split(r"\s*(?:[.;!?]|\s+-\s+)\s*", text[match.start():], maxsplit=1)[0].strip(" .,:;")
+        if phrase and gb.re.search(r"\band\b", phrase, flags=gb.re.IGNORECASE):
+            return phrase
+    return None
+
+
+def _is_conjunction_bound_context(evidence):
+    from . import graph_builder as gb
+
+    key = gb.normalize_space(evidence).casefold()
+    return bool(key and any(gb.re.search(pattern, key) for pattern in CONJUNCTION_BOUND_PATTERNS))
+
+
+def _is_clipped_conjunction_object(object_text, full_phrase):
+    from . import graph_builder as gb
+
+    object_key = gb.canonical_phrase(object_text)
+    full_key = gb.canonical_phrase(full_phrase)
+    if not object_key or not full_key or object_key == full_key:
+        return False
+    object_tokens = object_key.split()
+    full_tokens = full_key.split()
+    if len(object_tokens) > 4:
+        return False
+    if object_key not in full_key:
+        return False
+    return len(full_tokens) >= len(object_tokens) + 2
 
 
 def _normalize_predicate(predicate, object_text=""):
@@ -366,6 +421,23 @@ def validate_triple(candidate):
     if object_text:
         object_text = _repair_argument_span(object_text, evidence, "object")
         object_span = _span_offsets(evidence, object_text) if object_text else None
+
+    conjunction_full_object = _conjunction_bound_object_phrase(evidence) if _is_conjunction_bound_context(evidence) else None
+    if conjunction_full_object and object_raw and not object_text and _is_clipped_conjunction_object(object_raw, conjunction_full_object):
+        object_text = conjunction_full_object
+        object_span = _span_offsets(evidence, object_text)
+        reasons = [reason for reason in reasons if reason != "object_not_grounded"]
+        candidate.features["repaired_object_from_conjunction_bound"] = object_raw
+        candidate.features["conjunction_full_object"] = conjunction_full_object
+    elif conjunction_full_object and object_text and _is_clipped_conjunction_object(object_text, conjunction_full_object):
+        candidate.features["repaired_object_from_conjunction_bound"] = object_text
+        candidate.features["conjunction_full_object"] = conjunction_full_object
+        object_text = conjunction_full_object
+        object_span = _span_offsets(evidence, object_text)
+    elif _is_conjunction_bound_context(evidence) and object_text:
+        object_key = gb.canonical_phrase(object_text)
+        if len(object_key.split()) <= 4 and not gb.re.search(r"\b(?:and|or)\b|,", object_text, flags=gb.re.IGNORECASE):
+            reasons.append("clipped_conjunction_object")
 
     generic_subject = bool(subject and (_canonical_in(subject, GENERIC_ARGUMENTS) or gb.is_pronominal_or_deictic_phrase(subject)))
     generic_object = bool(object_text and (_canonical_in(object_text, GENERIC_ARGUMENTS) or gb.is_pronominal_or_deictic_phrase(object_text)))

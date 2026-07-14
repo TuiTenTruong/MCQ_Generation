@@ -93,6 +93,8 @@ def infer_fine_answer_type(answer, coarse_type="CONCEPT", question="", evidence=
         return "DATE_TIME"
     if re.fullmatch(r"\d+(?:\.\d+)?", answer) or coarse_type in {"CARDINAL", "QUANTITY", "PERCENT", "MONEY", "ORDINAL"}:
         return "NUMBER"
+    if coarse_type == "FAC" or re.search(r"\b(library|building|stadium|hospital|museum|school|hall|center|centre|station)\b", key):
+        return "FACILITY"
     if coarse_type == "PERSON" or is_probable_person_name(answer):
         return "PERSON"
 
@@ -113,7 +115,7 @@ def infer_fine_answer_type(answer, coarse_type="CONCEPT", question="", evidence=
         return "ARCHITECTURAL_STYLE"
     if re.search(r"\b(islam|christianity|buddhism|hinduism|judaism)\b", key):
         return "RELIGION"
-    if re.search(r"\b(hospital|room|hall|palace|chapel|tower|bridge|building|center|centre)\b", key):
+    if re.search(r"\b(hospital|room|hall|palace|chapel|tower|bridge|building|center|centre|library|stadium|museum|school|station)\b", key):
         return "FACILITY"
     if re.search(r"\b(empire|kingdom|dynasty|tribe|people|community|army|group|nation|brethren)\b", key):
         return "GROUP"
@@ -567,7 +569,8 @@ def template_question_candidates(edge, target_answer, target_type, target_fine_t
         if obj.casefold() == answer_key:
             questions.append(f"What does {subject_context} house?")
         elif subject.casefold() == answer_key:
-            questions.append(f"What houses {object_context}?")
+            facility_noun = "library" if re.search(r"\blibrary\b", target_answer, flags=re.IGNORECASE) else noun
+            questions.append(f"Which {facility_noun} houses {object_context}?")
     if predicate in {"created_by", "creator", "designed_by"}:
         if obj.casefold() == answer_key and target_fine_type == "PERSON":
             questions.append(f"Who created {subject_context}?")

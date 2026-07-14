@@ -1418,6 +1418,16 @@ def lexical_match_score(phrase_canonical, node):
     return best_score
 
 
+def is_combined_argument(text):
+    return bool(re.search(r"\b(?:and|or)\b|,|;", normalize_space(text), flags=re.IGNORECASE))
+
+
+def exact_node_match(phrase_canonical, node):
+    if not phrase_canonical:
+        return False
+    return any(canonical_phrase(candidate) == phrase_canonical for candidate in node_alias_texts(node))
+
+
 def semantic_match_score(phrase, node):
     """Tính điểm khớp semantic giữa phrase và một nút bằng embedding."""
     phrase = normalize_space(phrase)
@@ -1434,6 +1444,11 @@ def match_node(phrase, nodes):
     """Tìm nút phù hợp nhất cho phrase bằng khớp lexical rồi đến semantic."""
     phrase = normalize_entity_boundary_text(phrase)
     phrase_canonical = canonical_phrase(phrase)
+    if is_combined_argument(phrase):
+        for node in nodes:
+            if exact_node_match(phrase_canonical, node):
+                return node
+        return None
     best = None
     best_score = 0.0
 
@@ -1448,14 +1463,18 @@ def match_node(phrase, nodes):
     return None
 
 
-def make_fallback_node(phrase, evidence, score=None):
+def make_fallback_node(phrase, evidence, score=None, supporting_triple=None):
     """Tạo nút dự phòng khi phrase chưa khớp được với nút nào sẵn có."""
     phrase = normalize_entity_boundary_text(phrase, evidence)
     doc = nlp(phrase)
     canonical = canonical_phrase(phrase)
     label = doc.ents[0].label_ if doc.ents else "CONCEPT"
     label = normalize_spacy_entity_label(phrase, label, evidence)
-    inherited_score = 0.60 if score is None else max(0.0, min(1.0, float(score)))
+    triple_payload = supporting_triple or {}
+    raw_score = triple_payload.get("score", score if score is not None else triple_payload.get("confidence", 0.60))
+    inherited_score = max(0.0, min(1.0, float(raw_score if raw_score is not None else 0.60)))
+    quality = node_quality_score(phrase, node_type=label)
+    final_score = max(0.0, min(1.0, 0.45 * quality + 0.40 * inherited_score + 0.15))
     return {
         "id": canonical_id(canonical),
         "name": normalize_space(phrase),
@@ -1463,7 +1482,9 @@ def make_fallback_node(phrase, evidence, score=None):
         "type": label,
         "type_votes": {label: inherited_score},
         "score": inherited_score,
-        "quality_score": node_quality_score(phrase, node_type=label),
+        "quality_score": quality,
+        "edge_support": inherited_score,
+        "final_score": final_score,
         "aliases": [normalize_space(phrase)],
         "contexts": [evidence] if evidence else [],
         "candidate_sources": ["triple_fallback"],
@@ -1532,14 +1553,14 @@ def _legacy_build_graph_mixed_phase(nodes, triples):
         subject_node = match_node(triple["subject"], node_pool)
         object_node = match_node(triple["object"], node_pool)
         if subject_node is None:
-            subject_node = make_fallback_node(triple["subject"], triple["evidence"], score=triple.get("score", triple.get("confidence")))
+            subject_node = make_fallback_node(triple["subject"], triple["evidence"], supporting_triple=triple)
             linked_subject = match_node(subject_node["name"], node_pool)
             if linked_subject is not None:
                 subject_node = linked_subject
             else:
                 node_pool.append(subject_node)
         if object_node is None:
-            object_node = make_fallback_node(triple["object"], triple["evidence"], score=triple.get("score", triple.get("confidence")))
+            object_node = make_fallback_node(triple["object"], triple["evidence"], supporting_triple=triple)
             linked_object = match_node(object_node["name"], node_pool)
             if linked_object is not None:
                 object_node = linked_object
@@ -1711,6 +1732,7 @@ def rank_edges(graph, context_text=None, focus_keyphrases=None):
         subject = graph.nodes[source]
         object_data = graph.nodes[target]
         edge_quality = max(0.0, min(1.0, float(edge.get("score", edge.get("confidence", 0.0)) or 0.0)))
+        claim_questionability = max(0.0, min(1.0, float(edge.get("questionability_score", edge_quality) or 0.0)))
         centrality_score = (centrality.get(source, 0.0) + centrality.get(target, 0.0)) / 2
         source_agreement = min(1.0, max(0.0, (len(edge.get("sources", []) or []) - 1) * 0.35))
         focus_text = " ".join([
@@ -1722,10 +1744,11 @@ def rank_edges(graph, context_text=None, focus_keyphrases=None):
         keyword_score = keyword_overlap_score(focus_text, focus_keyphrases)
         penalty = edge_focus_penalty(subject, object_data)
         focus_score = (
-            0.50 * edge_quality
+            0.45 * claim_questionability
+            + 0.25 * edge_quality
             + 0.20 * keyword_score
-            + 0.15 * centrality_score
-            + 0.15 * source_agreement
+            + 0.05 * centrality_score
+            + 0.05 * source_agreement
             - penalty
         )
         focus_score = max(0.0, min(1.0, focus_score))
@@ -1750,6 +1773,10 @@ def rank_edges(graph, context_text=None, focus_keyphrases=None):
             "subject_span": edge.get("subject_span"),
             "object_span": edge.get("object_span"),
             "score": round(edge_quality, 4),
+            "claim_id": edge.get("claim_id", ""),
+            "claim_status": edge.get("claim_status", ""),
+            "questionability_score": round(float(claim_questionability), 4),
+            "claim_reasons": edge.get("claim_reasons", []),
             "focus_score": round(focus_score, 4),
             "edge_quality": round(float(edge_quality), 4),
             "source_agreement": round(float(source_agreement), 4),
@@ -1770,6 +1797,7 @@ def rank_edges(graph, context_text=None, focus_keyphrases=None):
             "quality_score": 1.0,
         }
         edge_quality = max(0.0, min(1.0, float(edge.get("score", edge.get("confidence", 0.0)) or 0.0)))
+        claim_questionability = max(0.0, min(1.0, float(edge.get("questionability_score", edge_quality) or 0.0)))
         centrality_score = centrality.get(source, 0.0)
         source_agreement = min(1.0, max(0.0, (len(edge.get("sources", []) or []) - 1) * 0.35))
         focus_text = " ".join([
@@ -1781,10 +1809,11 @@ def rank_edges(graph, context_text=None, focus_keyphrases=None):
         keyword_score = keyword_overlap_score(focus_text, focus_keyphrases)
         penalty = edge_focus_penalty(subject, object_data)
         focus_score = (
-            0.50 * edge_quality
+            0.45 * claim_questionability
+            + 0.25 * edge_quality
             + 0.20 * keyword_score
-            + 0.15 * centrality_score
-            + 0.15 * source_agreement
+            + 0.05 * centrality_score
+            + 0.05 * source_agreement
             - penalty
         )
         focus_score = max(0.0, min(1.0, focus_score))
@@ -1811,6 +1840,10 @@ def rank_edges(graph, context_text=None, focus_keyphrases=None):
             "subject_span": edge.get("subject_span"),
             "object_span": edge.get("object_span"),
             "score": round(edge_quality, 4),
+            "claim_id": edge.get("claim_id", ""),
+            "claim_status": edge.get("claim_status", ""),
+            "questionability_score": round(float(claim_questionability), 4),
+            "claim_reasons": edge.get("claim_reasons", []),
             "focus_score": round(focus_score, 4),
             "edge_quality": round(float(edge_quality), 4),
             "source_agreement": round(float(source_agreement), 4),

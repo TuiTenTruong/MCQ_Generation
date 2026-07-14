@@ -165,6 +165,10 @@ def assemble_mcq(question_data, distractors):
         "domain": question_data.get("domain", ""),
         "evidence": question_data["evidence"],
         "edge_score": question_data["edge_score"],
+        "claim_id": question_data.get("claim_id", ""),
+        "claim_status": question_data.get("claim_status", ""),
+        "questionability_score": question_data.get("questionability_score", ""),
+        "claim_reasons": question_data.get("claim_reasons", []),
         "focus_score": question_data.get("focus_score", ""),
         "centrality_score": question_data.get("centrality_score", ""),
         "keyword_overlap": question_data.get("keyword_overlap", ""),
@@ -224,6 +228,24 @@ def default_answer_type_quota(limit):
     }
 
 
+def _history_or_architecture_context(text):
+    text = normalize_space(text or "").casefold()
+    if not text:
+        return False
+    year_hits = len(re.findall(r"\b(?:1[5-9]\d{2}|20\d{2})\b", text))
+    date_terms = len(re.findall(r"\b(?:century|decade|year|completed|built|founded|inception|opened|constructed|renovated|designed)\b", text))
+    architecture_terms = len(re.findall(r"\b(?:library|stadium|building|mural|chapel|hall|campus|architecture|architectural|tower|basilica)\b", text))
+    return year_hits >= 2 or (year_hits >= 1 and date_terms >= 1) or (date_terms >= 2 and architecture_terms >= 1)
+
+
+def context_sensitive_answer_type_quota(limit, context_text=None):
+    quota = default_answer_type_quota(limit)
+    if _history_or_architecture_context(context_text):
+        desired = 4 if limit >= 8 else 3
+        quota["DATE_TIME"] = min(limit, max(quota.get("DATE_TIME", 0), desired))
+    return quota
+
+
 def quota_allows_type(type_counts, answer_type, limit, type_quota):
     if not type_quota:
         return True
@@ -244,7 +266,7 @@ def generate_mcqs(graph, limit=10, min_distractors=3, context_text=None, focus_k
     used_questions = set()
     type_counts = {}
     if type_quota == "auto":
-        type_quota = default_answer_type_quota(limit)
+        type_quota = context_sensitive_answer_type_quota(limit, context_text)
 
     ranked_edges = diversify_ranked_edges(rank_edges(graph, context_text=context_text, focus_keyphrases=focus_keyphrases))
     for edge in ranked_edges:
@@ -265,7 +287,7 @@ def generate_mcqs(graph, limit=10, min_distractors=3, context_text=None, focus_k
             continue
         try:
             question_data = generate_question(edge)
-            for key in ["focus_score", "centrality_score", "keyword_overlap", "focus_penalty", "focus_keyphrases"]:
+            for key in ["focus_score", "centrality_score", "keyword_overlap", "focus_penalty", "focus_keyphrases", "claim_id", "claim_status", "questionability_score", "claim_reasons"]:
                 if key in edge:
                     question_data[key] = edge[key]
             anchor_valid, anchor_reason = validate_anchor_for_question(question_data)

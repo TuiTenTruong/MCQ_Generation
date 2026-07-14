@@ -325,6 +325,7 @@ def main() -> None:
 
     if args.allow_model_downloads:
         os.environ["TRAINMCQ_ALLOW_MODEL_DOWNLOADS"] = "1"
+    os.environ["TRAINMCQ_ENABLE_EVENT_GRAPH"] = "1"
     if args.no_rebel:
         os.environ["TRAINMCQ_USE_REBEL"] = "0"
         os.environ.pop("TRAINMCQ_RELEASE_REBEL_AFTER_TRIPLES", None)

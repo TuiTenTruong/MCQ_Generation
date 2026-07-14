@@ -854,8 +854,9 @@ def assemble_graph(nodes, triples, topics=None):
     graph = gb.nx.MultiDiGraph()
     graph.graph["literal_edges"] = []
     graph.graph["schema"] = {
-        "graph_type": "heterogeneous_two_tier_levi",
-        "node_levels": ["entity", "topic", "relation"],
+        "graph_type": "claim_first_question_ready_multidigraph",
+        "node_levels": ["entity", "topic", "relation", "event"],
+        "claim_store": "accepted_claims_only",
         "topic_edge": "belongs_to_topic",
         "levi_transform": True,
         "direct_fact_edges_retained_for_mcq": True,
@@ -874,7 +875,7 @@ def assemble_graph(nodes, triples, topics=None):
     for triple in triples:
         subject_node = gb.match_node(triple["subject"], node_pool)
         if subject_node is None:
-            subject_node = gb.make_fallback_node(triple["subject"], triple["evidence"], score=triple.get("score", triple.get("confidence")))
+            subject_node = gb.make_fallback_node(triple["subject"], triple["evidence"], supporting_triple=triple)
             linked_subject = gb.match_node(subject_node["name"], node_pool)
             if linked_subject is not None:
                 subject_node = linked_subject
@@ -928,6 +929,10 @@ def assemble_graph(nodes, triples, topics=None):
                     "relation_grounding": triple.get("relation_grounding", {}),
                     "subject_span": triple.get("subject_span"),
                     "object_span": triple.get("object_span"),
+                    "claim_id": triple.get("claim_id", ""),
+                    "claim_status": triple.get("claim_status", ""),
+                    "questionability_score": triple.get("questionability_score", triple.get("score", triple["confidence"])),
+                    "claim_reasons": list(triple.get("claim_reasons", []) or []),
                     "literal": True,
                     "edge_role": "literal",
                     "graph_level": "entity_to_literal",
@@ -937,7 +942,7 @@ def assemble_graph(nodes, triples, topics=None):
 
         object_node = gb.match_node(triple["object"], node_pool)
         if object_node is None:
-            object_node = gb.make_fallback_node(triple["object"], triple["evidence"], score=triple.get("score", triple.get("confidence")))
+            object_node = gb.make_fallback_node(triple["object"], triple["evidence"], supporting_triple=triple)
             linked_object = gb.match_node(object_node["name"], node_pool)
             if linked_object is not None:
                 object_node = linked_object
@@ -988,6 +993,14 @@ def assemble_graph(nodes, triples, topics=None):
                 edge["modal_source"] = triple.get("modal_source", "")
             if triple.get("attribution_source") and not edge.get("attribution_source"):
                 edge["attribution_source"] = triple.get("attribution_source", "")
+            if triple.get("claim_id") and not edge.get("claim_id"):
+                edge["claim_id"] = triple.get("claim_id", "")
+            edge["claim_status"] = triple.get("claim_status", edge.get("claim_status", ""))
+            edge["questionability_score"] = max(
+                float(edge.get("questionability_score", edge.get("score", 0.0)) or 0.0),
+                float(triple.get("questionability_score", triple.get("score", triple["confidence"])) or 0.0),
+            )
+            edge["claim_reasons"] = list(dict.fromkeys(list(edge.get("claim_reasons", []) or []) + list(triple.get("claim_reasons", []) or [])))
             edge.setdefault("edge_role", "fact_relation")
             edge.setdefault("graph_level", "entity_to_entity")
             edge.setdefault("graph_projection", "direct_compat")
@@ -1013,6 +1026,10 @@ def assemble_graph(nodes, triples, topics=None):
                 relation_grounding=triple.get("relation_grounding", {}),
                 subject_span=triple.get("subject_span"),
                 object_span=triple.get("object_span"),
+                claim_id=triple.get("claim_id", ""),
+                claim_status=triple.get("claim_status", ""),
+                questionability_score=triple.get("questionability_score", triple.get("score", triple["confidence"])),
+                claim_reasons=list(triple.get("claim_reasons", []) or []),
                 edge_role="fact_relation",
                 graph_level="entity_to_entity",
                 graph_projection="direct_compat",

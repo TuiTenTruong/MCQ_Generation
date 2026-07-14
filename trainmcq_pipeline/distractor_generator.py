@@ -544,6 +544,7 @@ Rules:
 - Each distractor must still be clearly wrong according to the evidence.
 - Do NOT copy phrases from the evidence, especially phrases that could be interpreted as correct.
 - For PERSON, return full real-looking person names only.
+- For PERSON or artist/creator questions, return plausible full person or artist names, not roles, places, groups, or organizations.
 - For ORG/LOCATION, return specific named entities of the same kind.
 - For CONCEPT, return sibling concepts at the same abstraction level, not generic words.
 - Avoid vague alternatives such as "thing", "idea", "group", "people", "place", or "other".
@@ -568,7 +569,8 @@ def emergency_qwen_distractor_candidates(question_data, previous_candidates=None
         ),
     }
     result = call_qwen(EMERGENCY_DISTRACTOR_SYSTEM_PROMPT, payload)
-    return [{"text": value, "source": "qwen_emergency"} for value in result.get("distractors", [])]
+    source = "qwen_emergency_person" if effective_answer_type(question_data) == "PERSON" else "qwen_emergency"
+    return [{"text": value, "source": source} for value in result.get("distractors", [])]
 
 
 NUMBER_WORDS = {
@@ -782,7 +784,14 @@ def valid_candidate(candidate, question_data):
     if not distractor_type_compatible(candidate, question_data):
         return False
     if effective_type == "PERSON" and not looks_like_person_name(candidate):
-        return False
+        inferred_person_type = normalize_answer_type_label(infer_fine_answer_type(
+            candidate,
+            "PERSON",
+            question_data.get("question", ""),
+            question_data.get("evidence", ""),
+        ))
+        if inferred_person_type != "PERSON" or not is_title_like_name(candidate, normalize_space):
+            return False
     
     hard_named_anchor = anchor_ner in {"PERSON", "ORG", "LOCATION"} or effective_type in {"PERSON", "ORG", "LOCATION"}
     if hard_named_anchor and is_pure_proper_noun_candidate(anchor) and not is_title_like_name(candidate, normalize_space):
@@ -913,6 +922,7 @@ def rank_candidates(question_data, records):
             "qwen_person": 0.045,
             "qwen_publication": 0.045,
             "qwen_emergency": 0.03,
+            "qwen_emergency_person": 0.045,
             "wikidata": 0.045,
             "corpus_graph": 0.035,
             "literal_graph": 0.045,
@@ -929,7 +939,7 @@ def rank_candidates(question_data, records):
             min_answer_sim = 0.22
         if (target_type in {"ORG", "CONCEPT"} or target_type in PUBLICATION_TYPES) and record.get("source") == "qwen_publication":
             min_answer_sim = 0.18
-        if answer_sim < min_answer_sim and record.get("source") not in {"date_offset", "wikidata", "literal_graph"}:
+        if answer_sim < min_answer_sim and record.get("source") not in {"date_offset", "wikidata", "literal_graph", "qwen_emergency", "qwen_emergency_person"}:
             continue
         if answer_sim > 0.985 or question_sim > 0.985:
             continue
@@ -959,7 +969,7 @@ def rank_candidates(question_data, records):
     diversified = []
     for item in ranked:
         src = item["source"]
-        source_limit = {"wordnet": 3, "date_offset": 3, "wikidata": 3, "corpus_graph": 3, "literal_graph": 3, "qwen": 2, "qwen_person": 3, "qwen_publication": 3, "qwen_emergency": 2}.get(src, 2)
+        source_limit = {"wordnet": 3, "date_offset": 3, "wikidata": 3, "corpus_graph": 3, "literal_graph": 3, "qwen": 2, "qwen_person": 3, "qwen_publication": 3, "qwen_emergency": 3, "qwen_emergency_person": 3}.get(src, 2)
         if source_count.get(src, 0) >= source_limit:
             continue
         diversified.append(item)

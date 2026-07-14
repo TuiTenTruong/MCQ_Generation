@@ -21,6 +21,19 @@ from .graph_builder import (
     release_transformer_openie,
     reset_candidate_pipeline_stats,
 )
+from .event_extraction import (
+    assemble_event_layer,
+    event_graph_quality_metrics,
+    event_to_dict,
+    generate_event_candidates,
+    generate_event_mcqs,
+)
+from .claim_store import (
+    accepted_claim_triples,
+    build_claim_store,
+    claim_store_stats,
+    claims_to_dicts,
+)
 
 
 def load_squad_contexts(n_texts=50, min_chars=300, max_chars=1200, seed=42, split="train"):
@@ -76,6 +89,14 @@ def run_pipeline_for_text(text, mcq_limit=5):
     print(f"Pipeline stage: preprocess done in {time.time() - start_time:.1f}s; segments={len(preprocessing['segments'])}")
 
     stage_time = time.time()
+    print("Pipeline stage: event extraction start")
+    events, event_extraction_stats = generate_event_candidates(preprocessing["segments"])
+    print(
+        "Pipeline stage: event extraction done "
+        f"in {time.time() - stage_time:.1f}s; events={event_extraction_stats.get('validated_events', 0)}"
+    )
+
+    stage_time = time.time()
     print("Pipeline stage: triple extraction start")
     reset_candidate_pipeline_stats()
     triples = extract_triples(preprocessing["segments"])
@@ -86,12 +107,18 @@ def run_pipeline_for_text(text, mcq_limit=5):
     stage_time = time.time()
     print("Pipeline stage: graph build start")
     triple_extraction_stats = get_last_triple_extraction_stats()
-    candidate_nodes = extract_nodes(preprocessing["segments"], triples=triples)
     focus_keyphrases = extract_focus_keyphrases(text, top_n=12)
-    graph = build_graph(candidate_nodes, triples, topics=focus_keyphrases)
+    claims = build_claim_store(triples, focus_keyphrases=focus_keyphrases)
+    accepted_triples = accepted_claim_triples(claims)
+    claim_stats = claim_store_stats(claims)
+    triple_extraction_stats = {**triple_extraction_stats, **claim_stats}
+    candidate_nodes = extract_nodes(preprocessing["segments"], triples=accepted_triples)
+    graph = build_graph(candidate_nodes, accepted_triples, topics=focus_keyphrases)
+    event_layer_stats = assemble_event_layer(graph, events)
     candidate_pipeline_stats = get_last_candidate_pipeline_stats()
     graph_payload = graph_to_dict(graph)
     graph_quality = graph_quality_metrics(graph)
+    event_graph_quality = event_graph_quality_metrics(events)
     isolated_nodes = candidate_pipeline_stats.get("isolated_candidate_nodes", [])
     print(
         "Pipeline stage: graph build done "
@@ -108,6 +135,11 @@ def run_pipeline_for_text(text, mcq_limit=5):
         focus_keyphrases=focus_keyphrases,
         type_quota="auto",
     )
+    event_mcqs, event_skipped = generate_event_mcqs(events, limit=max(0, mcq_limit - len(mcqs)), graph=graph)
+    if event_mcqs:
+        mcqs.extend(event_mcqs[:max(0, mcq_limit - len(mcqs))])
+    if event_skipped:
+        skipped.extend({"stage": "event_mcq", **item} for item in event_skipped)
     print(f"Pipeline stage: MCQ generation done in {time.time() - stage_time:.1f}s; mcqs={len(mcqs)}")
 
     return {
@@ -118,7 +150,14 @@ def run_pipeline_for_text(text, mcq_limit=5):
         "nodes": graph_payload.get("nodes", []),
         "candidate_nodes": candidate_nodes,
         "isolated_nodes": isolated_nodes,
-        "triples": triples,
+        "triples": accepted_triples,
+        "candidate_triples": triples,
+        "claims": claims_to_dicts(claims),
+        "claim_store_stats": claim_stats,
+        "events": [event_to_dict(event) for event in events],
+        "event_extraction_stats": event_extraction_stats,
+        "event_layer_stats": event_layer_stats,
+        "event_graph_quality": event_graph_quality,
         "triple_extraction_stats": triple_extraction_stats,
         "candidate_pipeline_stats": candidate_pipeline_stats,
         "graph": graph_payload,
@@ -222,6 +261,10 @@ def flatten_triple_results(results):
                 "source": triple.get("source", ""),
                 "confidence": triple.get("confidence", ""),
                 "score": triple.get("score", ""),
+                "claim_id": triple.get("claim_id", ""),
+                "claim_status": triple.get("claim_status", ""),
+                "questionability_score": triple.get("questionability_score", ""),
+                "claim_reasons": " | ".join(triple.get("claim_reasons", []) or []),
                 "score_features": json.dumps(triple.get("score_features", {}), ensure_ascii=False),
                 "negated": triple.get("negated", ""),
                 "modal": triple.get("modal", ""),
@@ -255,36 +298,167 @@ def flatten_triple_results(results):
     return pd.DataFrame(rows)
 
 
+def flatten_claim_results(results):
+    rows = []
+    for result in results:
+        stats = result.get("claim_store_stats", {})
+        for claim in result.get("claims", []):
+            evidence = claim.get("evidence", {}) or {}
+            triple = claim.get("triple", {}) or {}
+            rows.append({
+                "text_id": result.get("text_id", ""),
+                "title": result.get("title", ""),
+                "claim_id": claim.get("claim_id", ""),
+                "status": claim.get("status", ""),
+                "head_text": claim.get("head_text", ""),
+                "predicate": claim.get("predicate", ""),
+                "tail_text": claim.get("tail_text", ""),
+                "score": claim.get("score", ""),
+                "questionability_score": claim.get("questionability_score", ""),
+                "confidence": claim.get("confidence", ""),
+                "source": claim.get("source", ""),
+                "extractor_agreement": " | ".join(claim.get("extractor_agreement", []) or []),
+                "reasons": " | ".join(claim.get("reasons", []) or []),
+                "evidence_text": evidence.get("text", ""),
+                "evidence_char_start": evidence.get("char_start", ""),
+                "evidence_char_end": evidence.get("char_end", ""),
+                "subject_span": json.dumps(triple.get("subject_span", None), ensure_ascii=False),
+                "object_span": json.dumps(triple.get("object_span", None), ensure_ascii=False),
+                "claims_total": stats.get("claims_total", ""),
+                "accepted_claims": stats.get("accepted_claims", ""),
+                "uncertain_claims": stats.get("uncertain_claims", ""),
+                "rejected_claims": stats.get("rejected_claims", ""),
+                "claim_rejection_reasons": json.dumps(stats.get("claim_rejection_reasons", {}), ensure_ascii=False),
+                "schema_version": stats.get("schema_version", ""),
+            })
+    return pd.DataFrame(rows)
+
+
+def flatten_event_results(results):
+    rows = []
+    for result in results:
+        stats = result.get("event_extraction_stats", {})
+        for event in result.get("events", []):
+            rows.append({
+                "text_id": result.get("text_id", ""),
+                "title": result.get("title", ""),
+                "event_id": event.get("event_id", ""),
+                "trigger": event.get("trigger", ""),
+                "predicate": event.get("predicate", ""),
+                "source": event.get("source", ""),
+                "confidence": event.get("confidence", ""),
+                "score": event.get("score", ""),
+                "valid": event.get("valid", ""),
+                "reasons": " | ".join(event.get("reasons", [])),
+                "trigger_span": json.dumps(event.get("trigger_span", None), ensure_ascii=False),
+                "original_evidence": event.get("original_evidence", event.get("evidence", "")),
+                "resolved_evidence": event.get("resolved_evidence", event.get("evidence", "")),
+                "effect_span": json.dumps((event.get("role_spans", {}) or {}).get("effect", []), ensure_ascii=False),
+                "cause_span": event.get("cause_span", ""),
+                "cause_items_json": json.dumps(event.get("cause_items", []), ensure_ascii=False),
+                "cue": event.get("cue", ""),
+                "quote_balanced": event.get("quote_balanced", ""),
+                "boundary_quality": (event.get("scores", {}) or {}).get("boundary_quality", ""),
+                "coreference_quality": (event.get("scores", {}) or {}).get("coreference_quality", ""),
+                "syntactic_role_support": (event.get("scores", {}) or {}).get("syntactic_role_support", ""),
+                "roles_json": json.dumps(event.get("roles", {}), ensure_ascii=False),
+                "scores_json": json.dumps(event.get("scores", {}), ensure_ascii=False),
+                "evidence": event.get("evidence", ""),
+                "marker_triggered_sentences": stats.get("marker_triggered_sentences", ""),
+                "rule_event_candidates": stats.get("rule_event_candidates", ""),
+                "validated_events": stats.get("validated_events", ""),
+                "rejected_events": stats.get("rejected_events", ""),
+                "rejection_reasons": json.dumps(stats.get("rejection_reasons", {}), ensure_ascii=False),
+            })
+    return pd.DataFrame(rows)
+
+
+def flatten_event_role_results(results):
+    rows = []
+    for result in results:
+        for event in result.get("events", []):
+            roles = event.get("roles", {}) or {}
+            role_spans = event.get("role_spans", {}) or {}
+            role_scores = event.get("role_scores", {}) or {}
+            for role, values in roles.items():
+                if role in {"cue", "cause_span"}:
+                    continue
+                for index, value in enumerate(values):
+                    spans = role_spans.get(role, []) or []
+                    scores = role_scores.get(role, []) or []
+                    rows.append({
+                        "text_id": result.get("text_id", ""),
+                        "title": result.get("title", ""),
+                        "event_id": event.get("event_id", ""),
+                        "role_id": f"{event.get('event_id', '')}_{role}_{index}",
+                        "role": role,
+                        "value": value,
+                        "value_original": value,
+                        "value_resolved": value,
+                        "original_span": json.dumps(spans[index] if index < len(spans) else None, ensure_ascii=False),
+                        "resolved_span": json.dumps(spans[index] if index < len(spans) else None, ensure_ascii=False),
+                        "linked_entity_id": "",
+                        "span_grounding": 1.0 if index < len(spans) and spans[index] else 0.0,
+                        "boundary_quality": (event.get("scores", {}) or {}).get("boundary_quality", ""),
+                        "syntactic_support": (event.get("scores", {}) or {}).get("syntactic_role_support", ""),
+                        "fluency": (event.get("scores", {}) or {}).get("role_fluency", ""),
+                        "role_score": scores[index] if index < len(scores) else event.get("score", ""),
+                        "reasons": " | ".join(event.get("reasons", [])),
+                        "predicate": event.get("predicate", ""),
+                        "score": event.get("score", ""),
+                        "evidence": event.get("evidence", ""),
+                    })
+    return pd.DataFrame(rows)
+
+
 def save_single_context_debug_outputs(
     results,
     debug_json_path="single_context_debug.json",
     nodes_csv_path="single_context_nodes.csv",
     triples_csv_path="single_context_triples.csv",
+    claims_csv_path="single_context_claims.csv",
     questions_csv_path="single_context_questions.csv",
+    events_csv_path="single_context_events.csv",
+    event_roles_csv_path="single_context_event_roles.csv",
 ):
     with open(debug_json_path, "w", encoding="utf-8") as file:
         json.dump(results, file, indent=2, ensure_ascii=False)
 
     nodes_df = flatten_node_results(results)
     triples_df = flatten_triple_results(results)
+    claims_df = flatten_claim_results(results)
     questions_df = flatten_mcq_results(results, config_name="single_context_debug")
+    events_df = flatten_event_results(results)
+    event_roles_df = flatten_event_role_results(results)
     nodes_df.to_csv(nodes_csv_path, index=False, encoding="utf-8")
     triples_df.to_csv(triples_csv_path, index=False, encoding="utf-8")
+    claims_df.to_csv(claims_csv_path, index=False, encoding="utf-8")
     questions_df.to_csv(questions_csv_path, index=False, encoding="utf-8")
+    events_df.to_csv(events_csv_path, index=False, encoding="utf-8")
+    event_roles_df.to_csv(event_roles_csv_path, index=False, encoding="utf-8")
 
     print("Saved:", debug_json_path)
     print("Saved:", nodes_csv_path)
     print("Saved:", triples_csv_path)
+    print("Saved:", claims_csv_path)
     print("Saved:", questions_csv_path)
+    print("Saved:", events_csv_path)
+    print("Saved:", event_roles_csv_path)
     return {
         "debug_json_path": str(debug_json_path),
         "nodes_csv_path": str(nodes_csv_path),
         "triples_csv_path": str(triples_csv_path),
+        "claims_csv_path": str(claims_csv_path),
         "questions_csv_path": str(questions_csv_path),
-        "debug_artifact_paths": [str(debug_json_path), str(nodes_csv_path), str(triples_csv_path), str(questions_csv_path)],
+        "events_csv_path": str(events_csv_path),
+        "event_roles_csv_path": str(event_roles_csv_path),
+        "debug_artifact_paths": [str(debug_json_path), str(nodes_csv_path), str(triples_csv_path), str(claims_csv_path), str(questions_csv_path), str(events_csv_path), str(event_roles_csv_path)],
         "node_rows": int(len(nodes_df)),
         "triple_rows": int(len(triples_df)),
+        "claim_rows": int(len(claims_df)),
         "question_rows": int(len(questions_df)),
+        "event_rows": int(len(events_df)),
+        "event_role_rows": int(len(event_roles_df)),
     }
 
 
@@ -316,6 +490,10 @@ def flatten_mcq_results(results, config_name="baseline_full_pipeline"):
                 "domain": mcq.get("domain", ""),
                 "evidence": mcq.get("evidence", ""),
                 "edge_score": mcq.get("edge_score", ""),
+                "claim_id": mcq.get("claim_id", ""),
+                "claim_status": mcq.get("claim_status", ""),
+                "questionability_score": mcq.get("questionability_score", ""),
+                "claim_reasons": " | ".join(mcq.get("claim_reasons", []) or []),
                 "focus_score": mcq.get("focus_score", ""),
                 "centrality_score": mcq.get("centrality_score", ""),
                 "keyword_overlap": mcq.get("keyword_overlap", ""),
@@ -323,11 +501,20 @@ def flatten_mcq_results(results, config_name="baseline_full_pipeline"):
                 "focus_keyphrases": " | ".join(mcq.get("focus_keyphrases", [])) if isinstance(mcq.get("focus_keyphrases", []), list) else mcq.get("focus_keyphrases", ""),
                 "question_source": mcq.get("question_source", ""),
                 "qwen_failure_reason": mcq.get("qwen_failure_reason", ""),
+                "event_id": mcq.get("event_id", ""),
+                "event_role": mcq.get("event_role", ""),
+                "question_type": mcq.get("question_type", ""),
                 "distractor_sources": " | ".join(item.get("source", "") for item in mcq.get("distractor_metadata", [])),
                 "distractor_scores": " | ".join(str(item.get("score", "")) for item in mcq.get("distractor_metadata", [])),
                 "distractor_answer_similarity": " | ".join(str(item.get("answer_similarity", "")) for item in mcq.get("distractor_metadata", [])),
                 "distractor_question_fit": " | ".join(str(item.get("question_fit_similarity", "")) for item in mcq.get("distractor_metadata", [])),
                 "distractor_cross_encoder_score": " | ".join(str(item.get("cross_encoder_score", "")) for item in mcq.get("distractor_metadata", [])),
+                "distractor_role_types": " | ".join(str(item.get("role", "")) for item in mcq.get("distractor_metadata", [])),
+                "distractor_role_type_scores": " | ".join(str(item.get("role_type_score", "")) for item in mcq.get("distractor_metadata", [])),
+                "distractor_length_balance": " | ".join(str(item.get("length_balance", "")) for item in mcq.get("distractor_metadata", [])),
+                "distractor_evidence_entailment": " | ".join(str(item.get("evidence_entailment", "")) for item in mcq.get("distractor_metadata", [])),
+                "distractor_plausibility": " | ".join(str(item.get("plausibility", "")) for item in mcq.get("distractor_metadata", [])),
+                "distractor_final_scores": " | ".join(str(item.get("final_score", item.get("score", ""))) for item in mcq.get("distractor_metadata", [])),
                 "text": result["text"],
                 "question_validity": "",
                 "answer_correctness": "",
