@@ -2,7 +2,7 @@
 
 from .runtime import CrossEncoder, HTTP_HEADERS, WIKIDATA_API, WIKIDATA_SPARQL, embedding_model, nlp, os, re, requests, time, torch, util, wn, select_torch_device
 from .preprocess import normalize_space
-from .graph_builder import canonical_phrase, compact_match_key, normalize_spacy_entity_label, token_jaccard
+from .graph_builder import canonical_phrase, compact_match_key, normalize_spacy_entity_label, node_quality_score, token_jaccard
 from .qwen import call_qwen
 from .question_generator import (
     answer_lexical_leakage,
@@ -29,6 +29,32 @@ GENERIC_PUBLICATION_DISTRACTORS = {
     "journalism", "school newspaper", "newspaper", "paper", "magazine", "publication",
     "journal", "yearbook", "outlet", "media outlet",
 }
+CONTEXT_DISTRACTOR_SOURCES = {"context_graph", "graph", "corpus_graph", "literal_graph"}
+HARD_GENERIC_DISTRACTOR_TERMS = GENERIC_CONCEPTS | {
+    "order", "result", "case", "example", "fact", "information", "data", "content",
+    "topic", "subject", "object", "relation", "predicate", "edge", "node", "answer",
+    "option", "choice", "mechanism", "function", "process", "system", "control",
+    "matter", "stuff", "entity", "item", "thing itself", "same thing",
+}
+HARD_DISTRACTOR_SOURCE_PRIOR = {
+    "context_graph": 0.22,
+    "wordnet": 0.20,
+    "wikidata": 0.20,
+    "literal_graph": 0.20,
+    "date_offset": 0.20,
+    "corpus_graph": 0.18,
+    "qwen_person": 0.18,
+    "qwen_publication": 0.18,
+    "qwen_emergency_person": 0.18,
+    "qwen_emergency": 0.17,
+    "qwen": 0.15,
+    "graph": 0.14,
+}
+HARD_CONTEXT_STOPWORDS = {
+    "the", "a", "an", "of", "to", "in", "on", "for", "and", "or", "with", "by",
+    "from", "as", "at", "within", "itself", "these", "those", "this", "that",
+    "some", "many", "much", "which", "who", "what", "where", "when", "how",
+}
 
 
 def normalize_answer_type_label(answer_type):
@@ -42,6 +68,7 @@ def normalize_answer_type_label(answer_type):
         "MAGAZINE": "MAGAZINE",
         "JOURNAL": "JOURNAL",
         "YEARBOOK": "YEARBOOK",
+        "WORK_OF_ART": "WORK_OF_ART",
         "BODY_WATER": "BODY_OF_WATER",
         "WATER_BODY": "BODY_OF_WATER",
         "WATERBODY": "BODY_OF_WATER",
@@ -130,8 +157,154 @@ def semantic_bucket(ner_type):
         "MAGAZINE": "MAGAZINE",
         "JOURNAL": "JOURNAL",
         "YEARBOOK": "YEARBOOK",
+        "WORK_OF_ART": "WORK_OF_ART",
     }
     return mapping.get(ner_type, "CONCEPT")
+
+
+def requested_difficulty(question_data):
+    return normalize_space(question_data.get("requested_difficulty", "")).upper()
+
+
+def candidate_answer_type(candidate, question_data):
+    candidate = normalize_space(candidate)
+    candidate_doc = nlp(candidate)
+    candidate_coarse = "CONCEPT"
+    exact_entities = [
+        ent
+        for ent in candidate_doc.ents
+        if normalize_space(ent.text).casefold() == candidate.casefold()
+    ]
+    if exact_entities:
+        candidate_coarse = normalize_spacy_entity_label(candidate, exact_entities[0].label_, candidate)
+    return normalize_answer_type_label(infer_fine_answer_type(
+        candidate,
+        candidate_coarse,
+        question_data.get("question", ""),
+        question_data.get("evidence", ""),
+    ))
+
+
+def hard_content_tokens(text):
+    doc = nlp(normalize_space(text))
+    tokens = []
+    for token in doc:
+        if token.is_stop or token.is_punct or token.is_space:
+            continue
+        value = normalize_space(token.lemma_ or token.text).casefold().strip(PHRASE_STRIP_CHARS)
+        if len(value) <= 1 or value in HARD_CONTEXT_STOPWORDS:
+            continue
+        tokens.append(value)
+    return tokens
+
+
+def hard_content_token_set(text):
+    return set(hard_content_tokens(text))
+
+
+def hard_context_text(question_data):
+    parts = [
+        question_data.get("question", ""),
+        question_data.get("evidence", ""),
+        question_data.get("domain", ""),
+        question_data.get("predicate", ""),
+        question_data.get("subject", ""),
+        question_data.get("object", ""),
+    ]
+    parts.extend(question_data.get("supporting_evidence_sentences", []) or [])
+    for item in question_data.get("supporting_path", []) or []:
+        if isinstance(item, (list, tuple)):
+            parts.extend(str(value) for value in item)
+        else:
+            parts.append(str(item))
+    parts.extend(question_data.get("focus_keyphrases", []) or [])
+    return " ".join(normalize_space(part) for part in parts if normalize_space(part))
+
+
+def lexical_context_overlap_score(candidate, question_data):
+    candidate_tokens = hard_content_token_set(candidate)
+    if not candidate_tokens:
+        return 0.0
+    context_tokens = hard_content_token_set(hard_context_text(question_data))
+    if not context_tokens:
+        return 0.0
+    return len(candidate_tokens & context_tokens) / max(1, len(candidate_tokens))
+
+
+def candidate_granularity_score(candidate, answer, answer_type):
+    answer_type = normalize_answer_type_label(answer_type)
+    if answer_type in {"DATE_TIME", "NUMBER"}:
+        return 1.0
+    candidate = normalize_space(candidate)
+    answer = normalize_space(answer)
+    if not candidate or not answer:
+        return 0.0
+    if is_title_like_name(candidate, normalize_space) and is_title_like_name(answer, normalize_space):
+        return 1.0
+    answer_count = max(1, len(hard_content_tokens(answer)))
+    candidate_count = max(1, len(hard_content_tokens(candidate)))
+    ratio = min(answer_count, candidate_count) / max(answer_count, candidate_count)
+    if answer_count >= 2 and candidate_count == 1 and answer_type == "CONCEPT":
+        ratio = min(ratio, 0.45)
+    if answer_count >= 3 and candidate_count <= 1:
+        ratio = min(ratio, 0.35)
+    return max(0.0, min(1.0, ratio))
+
+
+def candidate_specificity_score(candidate, answer_type):
+    candidate = normalize_space(candidate)
+    if not candidate:
+        return 0.0
+    key = candidate.casefold()
+    if key in HARD_GENERIC_DISTRACTOR_TERMS:
+        return 0.0
+    answer_type = normalize_answer_type_label(answer_type)
+    if answer_type in {"DATE_TIME", "NUMBER"}:
+        return 1.0
+    quality = node_quality_score(candidate, node_type="CONCEPT")
+    content = hard_content_tokens(candidate)
+    if not content:
+        return 0.0
+    if len(content) >= 2:
+        quality = max(quality, 0.75)
+    if is_title_like_name(candidate, normalize_space):
+        quality = max(quality, 0.85)
+    return max(0.0, min(1.0, float(quality)))
+
+
+def hard_similarity_score(answer_sim, answer_type, source):
+    answer_type = normalize_answer_type_label(answer_type)
+    source = str(source or "")
+    if answer_type in {"DATE_TIME", "NUMBER"} and source in {"date_offset", "literal_graph"}:
+        return 1.0
+    value = max(0.0, min(1.0, float(answer_sim or 0.0)))
+    if value >= 0.94:
+        return 0.15
+    if value >= 0.75:
+        return 0.45
+    if value >= 0.35:
+        return 0.85
+    if value >= 0.18:
+        return 0.65
+    if value >= 0.08:
+        return 0.35
+    return 0.0
+
+
+def evidence_distractor_allowed(candidate, question_data, record=None):
+    """Allow hard near-miss options from the context graph, but keep generated candidates off evidence text."""
+    if requested_difficulty(question_data) not in {"HARD", "MEDIUM"}:
+        return False
+    source = str((record or {}).get("source", ""))
+    if source not in CONTEXT_DISTRACTOR_SOURCES:
+        return False
+    candidate = normalize_space(candidate)
+    anchor = normalize_space(question_data.get("anchor", ""))
+    if not candidate or token_overlap_ratio(candidate, anchor) >= 0.65:
+        return False
+    if candidate.casefold() in HARD_GENERIC_DISTRACTOR_TERMS:
+        return False
+    return distractor_type_compatible(candidate, question_data)
 
 
 def graph_candidates(question_data, graph):
@@ -212,8 +385,11 @@ GRAPH_SAFE_DISTRACTOR_TYPES = {"DATE_TIME", "NUMBER"}
 
 
 WORDNET_STRIP_CHARS = PHRASE_STRIP_CHARS
-WORDNET_PRIMARY_TYPES = {"CONCEPT", "GROUP", "FACILITY", "RELIGION", "AWARD", "ARCHITECTURAL_STYLE", "BODY_OF_WATER", "ORG"}
-WORDNET_EXCLUDED_TYPES = {"PERSON", "DATE_TIME", "NUMBER"}
+WORDNET_PRIMARY_TYPES = {"CONCEPT", "GROUP", "FACILITY", "RELIGION", "AWARD", "ARCHITECTURAL_STYLE", "BODY_OF_WATER"}
+WORDNET_EXCLUDED_TYPES = {
+    "PERSON", "DATE_TIME", "NUMBER", "ORG", "LOCATION", "WORK_OF_ART",
+    "PUBLICATION", "NEWSPAPER", "MAGAZINE", "JOURNAL", "YEARBOOK",
+}
 
 
 def has_common_noun_head(text):
@@ -232,8 +408,6 @@ def wordnet_supports_answer(question_data):
     answer_type = effective_answer_type(question_data)
     anchor = normalize_space(question_data.get("anchor", ""))
     if answer_type in WORDNET_EXCLUDED_TYPES:
-        return False
-    if answer_type == "ORG" and is_proper_noun_phrase(anchor):
         return False
     if is_proper_noun_phrase(anchor) and not has_common_noun_head(anchor):
         return False
@@ -496,6 +670,7 @@ Rules:
 - Do not use any phrase that appears in the evidence.
 - Avoid generic words such as thing, way, area, group, people, years.
 - Prefer candidates from the same domain and same abstraction level as the correct answer.
+- If requested_difficulty is HARD, make all candidates near-miss sibling answers: same answer type, same granularity, and plausible under the question wording, but not entailed by the evidence.
 - Bad: correct answer 'ESA' -> distractor 'space' or 'organization'. Good: 'NASA', 'JAXA', 'Roscosmos'.
 - Bad: correct answer 'supernatural intervention' -> distractor 'commitment'. Good: 'miracle', 'magic', 'divine action'.
 - For PERSON: return real person names only.
@@ -518,9 +693,11 @@ def qwen_distractor_candidates(question_data, count=8):
         "answer_type": effective_answer_type(question_data),
         "domain": question_data.get("domain", ""),
         "evidence": question_data["evidence"],
+        "supporting_evidence": question_data.get("supporting_evidence_sentences", []) or [],
+        "requested_difficulty": requested_difficulty(question_data) or "EASY",
         "number_of_candidates": count,
     }
-    result = call_qwen(DISTRACTOR_SYSTEM_PROMPT, payload)
+    result = call_qwen(DISTRACTOR_SYSTEM_PROMPT, payload, generation_profile="distractor_generation")
     return [{"text": value, "source": "qwen"} for value in result.get("distractors", [])]
 
 
@@ -561,6 +738,8 @@ def emergency_qwen_distractor_candidates(question_data, previous_candidates=None
         "answer_type": effective_answer_type(question_data),
         "domain": question_data.get("domain", ""),
         "evidence": question_data["evidence"],
+        "supporting_evidence": question_data.get("supporting_evidence_sentences", []) or [],
+        "requested_difficulty": requested_difficulty(question_data) or "EASY",
         "failed_or_previous_candidates": [item.get("text", str(item)) if isinstance(item, dict) else str(item) for item in previous_candidates],
         "number_of_candidates": count,
         "instruction": (
@@ -568,7 +747,7 @@ def emergency_qwen_distractor_candidates(question_data, previous_candidates=None
             "same granularity, and no overlap with the failed candidates."
         ),
     }
-    result = call_qwen(EMERGENCY_DISTRACTOR_SYSTEM_PROMPT, payload)
+    result = call_qwen(EMERGENCY_DISTRACTOR_SYSTEM_PROMPT, payload, generation_profile="distractor_generation")
     source = "qwen_emergency_person" if effective_answer_type(question_data) == "PERSON" else "qwen_emergency"
     return [{"text": value, "source": source} for value in result.get("distractors", [])]
 
@@ -723,18 +902,13 @@ def looks_like_person_name(text):
 
 STRICT_DISTRACTOR_TYPES = {
     "DATE_TIME", "NUMBER", "PERSON", "LOCATION", "FACILITY", "BODY_OF_WATER",
-    "AWARD", "ARCHITECTURAL_STYLE", "RELIGION",
+    "AWARD", "ARCHITECTURAL_STYLE", "RELIGION", "ORG", "WORK_OF_ART",
 }
 
 
 def distractor_type_compatible(candidate, question_data):
     target_type = normalize_answer_type_label(effective_answer_type(question_data))
-    candidate_type = normalize_answer_type_label(infer_fine_answer_type(
-        candidate,
-        target_type,
-        question_data.get("question", ""),
-        question_data.get("evidence", ""),
-    ))
+    candidate_type = candidate_answer_type(candidate, question_data)
     if target_type in PUBLICATION_TYPES:
         return candidate_type in PUBLICATION_TYPES
     if target_type in STRICT_DISTRACTOR_TYPES:
@@ -746,9 +920,62 @@ def distractor_type_compatible(candidate, question_data):
     return True
 
 
+def context_graph_candidates(question_data, graph, limit=40):
+    """Use sibling entities/topics from the same context as near-miss distractors."""
+    target_type = normalize_answer_type_label(effective_answer_type(question_data))
+    target_bucket = semantic_bucket(target_type)
+    anchor_key = normalize_space(question_data.get("anchor", "")).casefold()
+    evidence_key = normalize_space(question_data.get("evidence", "")).casefold()
+    rows = []
+    seen = set()
+    for _, data in graph.nodes(data=True):
+        if str(data.get("node_kind", "")).casefold() == "relation":
+            continue
+        if str(data.get("schema_role", "")).casefold() in {"levi_relation", "relation"}:
+            continue
+        name = normalize_space(data.get("name", ""))
+        key = name.casefold()
+        if not name or key == anchor_key or key in seen:
+            continue
+        node_type = normalize_answer_type_label(infer_fine_answer_type(
+            name,
+            data.get("type", "CONCEPT"),
+            question_data.get("question", ""),
+            question_data.get("evidence", ""),
+        ))
+        if target_type in PUBLICATION_TYPES:
+            if node_type not in PUBLICATION_TYPES:
+                continue
+        elif target_type in STRICT_DISTRACTOR_TYPES:
+            if semantic_bucket(node_type) != target_bucket:
+                continue
+        elif target_bucket != "CONCEPT" and semantic_bucket(node_type) != target_bucket:
+            continue
+        elif target_bucket == "CONCEPT" and node_type in {"PERSON", "DATE_TIME", "NUMBER"}:
+            continue
+
+        contexts = [normalize_space(ctx) for ctx in data.get("contexts", []) or [] if normalize_space(ctx)]
+        context_hit = any(ctx.casefold() != evidence_key for ctx in contexts)
+        same_evidence_hit = any(ctx.casefold() == evidence_key for ctx in contexts)
+        rows.append({
+            "text": name,
+            "source": "context_graph",
+            "candidate_answer_type": node_type,
+            "corpus_context_hit": context_hit,
+            "same_evidence_hit": same_evidence_hit,
+            "node_graph_level": data.get("graph_level", ""),
+            "node_kind": data.get("node_kind", ""),
+            "node_score": data.get("final_score", data.get("score", 0.0)),
+        })
+        seen.add(key)
+        if len(rows) >= limit:
+            break
+    return rows
+
+
 CANDIDATE_STRIP_CHARS = PHRASE_STRIP_CHARS
 
-def valid_candidate(candidate, question_data):
+def valid_candidate(candidate, question_data, record=None):
     """Kiểm tra xem một ứng viên distractor có hợp lệ hay không."""
     candidate = normalize_space(candidate).strip(CANDIDATE_STRIP_CHARS)
     anchor = question_data["anchor"]
@@ -805,7 +1032,7 @@ def valid_candidate(candidate, question_data):
         return False
     if overlap >= 0.68 and len(anchor.split()) > 2 and (anchor_key in candidate_key or candidate_key in anchor_key):
         return False
-    if candidate.casefold() in evidence.casefold():
+    if candidate.casefold() in evidence.casefold() and not evidence_distractor_allowed(candidate, question_data, record):
         return False
     if len(candidate.split()) > 8:
         return False
@@ -881,12 +1108,114 @@ def cross_encoder_rerank_scores(question_data, candidate_values):
         return [0.5] * len(candidate_values)
 
 
+def hard_distractor_profile(question_data, record):
+    """Score whether a candidate is a hard but still wrong distractor."""
+    candidate = normalize_space(record.get("text", ""))
+    answer = normalize_space(question_data.get("anchor", ""))
+    answer_type = normalize_answer_type_label(effective_answer_type(question_data))
+    source = str(record.get("source", ""))
+    candidate_type = normalize_answer_type_label(record.get("candidate_answer_type") or candidate_answer_type(candidate, question_data))
+    answer_overlap = token_overlap_ratio(candidate, answer)
+    type_match = distractor_type_compatible(candidate, question_data)
+    granularity = candidate_granularity_score(candidate, answer, answer_type)
+    specificity = candidate_specificity_score(candidate, answer_type)
+    context_overlap = lexical_context_overlap_score(candidate, question_data)
+    answer_sim = float(record.get("answer_similarity", 0.0) or 0.0)
+    question_fit = max(0.0, min(1.0, float(record.get("question_fit_similarity", 0.0) or 0.0)))
+    evidence_fit = max(0.0, min(1.0, float(record.get("evidence_similarity", 0.0) or 0.0)))
+    source_prior = HARD_DISTRACTOR_SOURCE_PRIOR.get(source, 0.12)
+    if record.get("corpus_context_hit"):
+        source_prior += 0.04
+    if record.get("same_evidence_hit") and requested_difficulty(question_data) == "HARD":
+        source_prior += 0.03
+    if source == "context_graph":
+        node_score = max(0.0, min(1.0, float(record.get("node_score", 0.0) or 0.0)))
+        source_prior += 0.04 * node_score
+
+    generic = candidate.casefold() in HARD_GENERIC_DISTRACTOR_TERMS
+    if answer_type == "CONCEPT" and len(hard_content_tokens(answer)) >= 2 and len(hard_content_tokens(candidate)) <= 1:
+        granularity = min(granularity, 0.42)
+
+    score = (
+        (0.18 if type_match else -0.45)
+        + source_prior
+        + 0.17 * hard_similarity_score(answer_sim, answer_type, source)
+        + 0.12 * question_fit
+        + 0.07 * evidence_fit
+        + 0.11 * context_overlap
+        + 0.17 * granularity
+        + 0.10 * specificity
+        - 0.18 * min(1.0, answer_overlap)
+    )
+    if generic:
+        score -= 0.30
+    if answer_overlap >= 0.65:
+        score -= 0.22
+
+    threshold = 0.62
+    if answer_type in {"DATE_TIME", "NUMBER", "PERSON", "ORG", "LOCATION", "FACILITY"}:
+        threshold = 0.58
+    if source in {"date_offset", "literal_graph", "wikidata"}:
+        threshold -= 0.04
+
+    rejection = ""
+    if not type_match:
+        rejection = "distractor_type_mismatch"
+    elif generic:
+        rejection = "generic_hard_distractor"
+    elif answer_overlap >= 0.65:
+        rejection = "distractor_too_close_to_answer"
+    elif granularity < 0.50 and answer_type not in {"DATE_TIME", "NUMBER"}:
+        rejection = "distractor_granularity_too_easy"
+    elif score < threshold:
+        rejection = "distractor_not_plausible_enough"
+
+    hardness_value = max(0.0, min(1.0, score))
+    if rejection:
+        hardness_value = min(hardness_value, max(0.0, threshold - 0.01))
+
+    return {
+        "candidate_answer_type": candidate_type,
+        "distractor_hardness": round(float(hardness_value), 4),
+        "hard_distractor": rejection == "",
+        "hard_rejection_reason": rejection,
+        "hard_granularity": round(float(granularity), 4),
+        "hard_context_overlap": round(float(context_overlap), 4),
+        "hard_specificity": round(float(specificity), 4),
+        "hard_threshold": round(float(threshold), 4),
+    }
+
+
+def hard_distractor_rejection_reason(question_data, record):
+    profile = hard_distractor_profile(question_data, record)
+    return profile.get("hard_rejection_reason", "")
+
+
+def select_ranked_distractors(question_data, ranked, count):
+    difficulty = requested_difficulty(question_data)
+    if difficulty == "HARD":
+        hard = [item for item in ranked if item.get("hard_distractor")]
+        return hard[:count]
+    if difficulty == "MEDIUM":
+        preferred = sorted(
+            ranked,
+            key=lambda item: (
+                bool(item.get("hard_distractor")),
+                float(item.get("distractor_hardness", 0.0)),
+                float(item.get("score", 0.0)),
+            ),
+            reverse=True,
+        )
+        return preferred[:count]
+    return ranked[:count]
+
+
 def rank_candidates(question_data, records):
     """Lọc trùng, chấm điểm và xếp hạng toàn bộ ứng viên distractor."""
     unique = {}
     for record in records:
         text = normalize_space(record["text"])
-        if valid_candidate(text, question_data):
+        if valid_candidate(text, question_data, record):
             normalized_record = dict(record)
             normalized_record["text"] = text
             unique.setdefault(text.casefold(), normalized_record)
@@ -924,6 +1253,7 @@ def rank_candidates(question_data, records):
             "qwen_emergency": 0.03,
             "qwen_emergency_person": 0.045,
             "wikidata": 0.045,
+            "context_graph": 0.035,
             "corpus_graph": 0.035,
             "literal_graph": 0.045,
             "date_offset": 0.05,
@@ -937,9 +1267,11 @@ def rank_candidates(question_data, records):
             min_answer_sim = 0.18
         if target_type in {"ORG", "LOCATION"}:
             min_answer_sim = 0.22
+        if record.get("source") == "context_graph":
+            min_answer_sim = 0.08
         if (target_type in {"ORG", "CONCEPT"} or target_type in PUBLICATION_TYPES) and record.get("source") == "qwen_publication":
             min_answer_sim = 0.18
-        if answer_sim < min_answer_sim and record.get("source") not in {"date_offset", "wikidata", "literal_graph", "qwen_emergency", "qwen_emergency_person"}:
+        if answer_sim < min_answer_sim and record.get("source") not in {"date_offset", "wikidata", "literal_graph", "context_graph", "qwen_emergency", "qwen_emergency_person"}:
             continue
         if answer_sim > 0.985 or question_sim > 0.985:
             continue
@@ -952,7 +1284,7 @@ def rank_candidates(question_data, records):
             + fluency_prior
             + source_bonus
         )
-        ranked.append({
+        ranked_item = {
             **record,
             "answer_similarity": round(float(answer_sim), 4),
             "question_fit_similarity": round(float(question_sim), 4),
@@ -961,15 +1293,25 @@ def rank_candidates(question_data, records):
             "overlap_penalty": round(float(overlap_penalty), 4),
             "fluency_prior": round(float(fluency_prior), 4),
             "score": round(score, 4),
-        })
+        }
+        ranked_item.update(hard_distractor_profile(question_data, ranked_item))
+        difficulty = requested_difficulty(question_data)
+        if difficulty == "HARD":
+            final_score = 0.62 * float(ranked_item.get("distractor_hardness", 0.0)) + 0.38 * float(ranked_item["score"])
+        elif difficulty == "MEDIUM":
+            final_score = 0.35 * float(ranked_item.get("distractor_hardness", 0.0)) + 0.65 * float(ranked_item["score"])
+        else:
+            final_score = float(ranked_item["score"])
+        ranked_item["final_score"] = round(float(final_score), 4)
+        ranked.append(ranked_item)
 
-    ranked = sorted(ranked, key=lambda x: x["score"], reverse=True)
+    ranked = sorted(ranked, key=lambda x: x.get("final_score", x["score"]), reverse=True)
 
     source_count = {}
     diversified = []
     for item in ranked:
         src = item["source"]
-        source_limit = {"wordnet": 3, "date_offset": 3, "wikidata": 3, "corpus_graph": 3, "literal_graph": 3, "qwen": 2, "qwen_person": 3, "qwen_publication": 3, "qwen_emergency": 3, "qwen_emergency_person": 3}.get(src, 2)
+        source_limit = {"wordnet": 3, "date_offset": 3, "wikidata": 3, "context_graph": 3, "corpus_graph": 3, "literal_graph": 3, "graph": 3, "qwen": 2, "qwen_person": 3, "qwen_publication": 3, "qwen_emergency": 3, "qwen_emergency_person": 3}.get(src, 2)
         if source_count.get(src, 0) >= source_limit:
             continue
         diversified.append(item)
@@ -996,6 +1338,7 @@ def generate_distractors(question_data, graph, count=3):
     records.extend(date_offset_candidates(question_data, limit=10))
     literal_records = literal_graph_candidates(question_data, graph)
     records.extend(literal_records)
+    records.extend(context_graph_candidates(question_data, graph, limit=40))
 
     if target_type in {"PERSON", "ORG", "LOCATION"} or publication_context:
         records.extend(graph_candidates(question_data, graph))
@@ -1013,9 +1356,11 @@ def generate_distractors(question_data, graph, count=3):
         records.extend(candidates_with_source(qwen_distractor_candidates(question_data, count=18), "qwen_publication"))
 
     ranked = rank_candidates(question_data, records)
+    selected = select_ranked_distractors(question_data, ranked, count)
 
-    if len(ranked) < count:
+    if len(selected) < count:
         records.extend(qwen_distractor_candidates(question_data, count=18))
         ranked = rank_candidates(question_data, records)
+        selected = select_ranked_distractors(question_data, ranked, count)
 
-    return ranked[:count], ranked
+    return selected, ranked

@@ -38,7 +38,9 @@ COREF_SNAPSHOT_PATTERNS = [
     "tokenizer_config.json",
     "vocab.json",
 ]
-USE_FASTCOREF = True
+USE_FASTCOREF = os.environ.get("TRAINMCQ_USE_FASTCOREF", "1").strip().casefold() not in {
+    "0", "false", "no", "off", ""
+}
 LOG_FASTCOREF_LOAD = False
 FASTCOREF_MAX_TOKENS_IN_BATCH = 1024
 PRONOUNS = {
@@ -46,6 +48,14 @@ PRONOUNS = {
     "this", "that", "these", "those"
 }
 POSSESSIVE_PRONOUNS = {"his", "her", "hers", "its", "their", "theirs"}
+DEICTIC_NOMINAL_RE = re.compile(r"^(?:this|that|these|those)\s+[A-Za-z][\w'-]*$", re.IGNORECASE)
+COREF_ANTECEDENT_CLAUSE_RE = re.compile(
+    r"\s+(?:designed|created|written|built|located|completed|founded|established|"
+    r"which|who|that)\b.*$",
+    re.IGNORECASE,
+)
+PARENTHETICAL_NICKNAME_RE = re.compile(r"\s*\([\"'][^\"']{1,80}[\"']\)")
+NICKNAME_ONLY_RE = re.compile(r"^\(?\s*[\"'][^\"']{1,80}[\"']\s*\)?$")
 ALLOW_REPEATED_SINGLE_WORDS = {
     "had", "that", "is", "was", "were", "do", "does", "did", "very", "so", "no",
 }
@@ -224,6 +234,11 @@ def release_coref_model():
 def is_pronoun_mention(text):
     return normalize_space(text).casefold() in PRONOUNS
 
+
+def is_deictic_nominal_mention(text):
+    """Return True for unresolved mentions such as ``this mural``."""
+    return bool(DEICTIC_NOMINAL_RE.fullmatch(normalize_space(text)))
+
 #sở hữu cách
 def possessive_form(entity):
     entity = normalize_space(entity)
@@ -260,12 +275,78 @@ def collapse_adjacent_duplicate_phrases(text, max_phrase_len=6):
     return normalize_space(" ".join(output))
 
 
+def compact_coref_antecedent(mention):
+    """Keep a nominal antecedent without copying relative/participial clauses."""
+    mention = normalize_space(mention).strip(" .,:;!?\"'")
+    if not mention:
+        return ""
+    mention = re.split(r"\s*[,;]\s*", mention, maxsplit=1)[0]
+    mention = PARENTHETICAL_NICKNAME_RE.sub("", mention)
+    mention = COREF_ANTECEDENT_CLAUSE_RE.sub("", mention)
+    mention = re.sub(
+        r"^(?:his|her|their)\s+(?:son|daughter|father|mother|brother|sister)\s+",
+        "",
+        mention,
+        flags=re.IGNORECASE,
+    )
+    return normalize_space(mention).strip(" .,:;!?\"'")
+
+
+def iter_valid_coref_spans(text, cluster):
+    """Yield only valid character spans from a FastCoref cluster."""
+    text_len = len(text)
+    if not cluster:
+        return
+    for mention in cluster:
+        if mention is None:
+            continue
+        if isinstance(mention, dict):
+            mention = (mention.get("start"), mention.get("end"))
+        try:
+            if len(mention) != 2:
+                continue
+            start, end = mention
+        except (TypeError, ValueError):
+            continue
+        try:
+            start = int(start)
+            end = int(end)
+        except (TypeError, ValueError):
+            continue
+        if start < 0 or end <= start or start >= text_len:
+            continue
+        yield start, min(end, text_len)
+
+
 def choose_cluster_main(text, cluster):
-    for start, end in cluster:
-        mention = normalize_space(text[start:end])
-        if mention and not is_pronoun_mention(mention):
-            return mention
-    return None
+    """Choose the most specific short nominal mention in a coreference cluster."""
+    candidates = []
+    for start, end in iter_valid_coref_spans(text, cluster):
+        raw_mention = normalize_space(text[start:end])
+        if not raw_mention or is_pronoun_mention(raw_mention):
+            continue
+        if NICKNAME_ONLY_RE.fullmatch(raw_mention):
+            continue
+        mention = compact_coref_antecedent(raw_mention)
+        if NICKNAME_ONLY_RE.fullmatch(mention):
+            continue
+        words = mention.split()
+        if not mention or len(words) > 8:
+            continue
+        title_tokens = sum(
+            bool(word[:1].isupper())
+            for word in words
+            if word.casefold() not in {"the", "a", "an", "of", "and", "for"}
+        )
+        deictic_penalty = 6.0 if is_deictic_nominal_mention(mention) else 0.0
+        specificity_bonus = 1.0 if re.search(
+            r"\b(?:mural|painting|album|book|novel|film|library|stadium|company|university)\b",
+            mention,
+            flags=re.IGNORECASE,
+        ) else 0.0
+        score = 2.0 * title_tokens + specificity_bonus - 0.10 * len(words) - deictic_penalty
+        candidates.append((score, -len(words), mention))
+    return max(candidates)[2] if candidates else None
 
 
 def resolve_coreferences_with_fastcoref(text):
@@ -296,20 +377,29 @@ def resolve_coreferences_with_fastcoref(text):
         return None, []
     if not preds:
         return text, []
-    clusters = preds[0].get_clusters(as_strings=False)
+    try:
+        clusters = preds[0].get_clusters(as_strings=False) or []
 
-    replacements = []
-    for cluster in clusters:
-        main = choose_cluster_main(text, cluster)
-        if not main:
-            continue
-        for start, end in cluster:
-            mention = normalize_space(text[start:end])
-            if not mention or mention == main:
+        replacements = []
+        for cluster in clusters:
+            valid_spans = list(iter_valid_coref_spans(text, cluster))
+            if not valid_spans:
                 continue
-            if is_pronoun_mention(mention):
-                replacement = possessive_form(main) if mention.casefold() in POSSESSIVE_PRONOUNS else main
-                replacements.append((start, end, replacement, mention, main))
+            main = choose_cluster_main(text, valid_spans)
+            if not main:
+                continue
+            for start, end in valid_spans:
+                mention = normalize_space(text[start:end])
+                if not mention or mention == main:
+                    continue
+                if is_pronoun_mention(mention) or is_deictic_nominal_mention(mention):
+                    replacement = possessive_form(main) if mention.casefold() in POSSESSIVE_PRONOUNS else main
+                    replacements.append((start, end, replacement, mention, main))
+    except Exception as error:
+        COREF_BACKEND = "heuristic_fallback"
+        COREF_ERROR = f"fastcoref_postprocess_failed: {error}"
+        print(f"fastcoref postprocess failed, dung heuristic fallback: {error}")
+        return None, []
 
     resolved = text
     for start, end, replacement, _, _ in sorted(replacements, key=lambda item: item[0], reverse=True):
@@ -359,6 +449,29 @@ def resolve_coreferences(text):
     }
 
 
+def is_graphable_sentence(sentence):
+    """Keep sentences with a grounded relation even when POS tagging misses its verb."""
+    sentence = normalize_space(sentence)
+    if not sentence:
+        return False
+    doc = nlp(sentence)
+    content_tokens = [token for token in doc if token.is_alpha and not token.is_stop]
+    has_noun = any(token.pos_ in {"NOUN", "PROPN"} for token in doc)
+    has_verb = any(token.pos_ in {"VERB", "AUX"} for token in doc)
+    if len(content_tokens) < 3 or not has_noun:
+        return False
+    if has_verb:
+        return True
+
+    # Some short broadcast/air constructions are consistently tagged as noun
+    # sequences (for example, ``SBC TV air from Bosaso``).  The declarative
+    # surface registry is stricter evidence of a relation than a broad lexical
+    # verb whitelist, so reuse it as the fallback gate.
+    from .surface_rules import iter_surface_emissions
+
+    return next(iter_surface_emissions(sentence, {}), None) is not None
+
+
 def preprocess_text(text):
     cleaned = clean_text(text)
     coref = resolve_coreferences(cleaned)
@@ -368,11 +481,7 @@ def preprocess_text(text):
     segments = []
 
     for sentence in resolved_sentences:
-        doc = nlp(sentence)
-        content_tokens = [t for t in doc if t.is_alpha and not t.is_stop]
-        has_noun = any(t.pos_ in {"NOUN", "PROPN"} for t in doc)
-        has_verb = any(t.pos_ in {"VERB", "AUX"} for t in doc)
-        if len(content_tokens) >= 3 and has_noun and has_verb:
+        if is_graphable_sentence(sentence):
             segments.append(sentence)
 
     return {

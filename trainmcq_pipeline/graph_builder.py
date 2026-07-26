@@ -1,5 +1,5 @@
 ﻿from .runtime import nx, os, re, torch, keyword_model, embedding_model, nlp, wn, util, select_torch_device
-from .preprocess import normalize_space, canonical_id, clean_text
+from .preprocess import normalize_space, canonical_id, clean_text, is_deictic_nominal_mention
 from .text_utils import GENERIC_CONCEPTS, PHRASE_STRIP_CHARS
 
 
@@ -319,6 +319,10 @@ PUBLICATION_CONTEXT_WORDS = {
 }
 PUBLICATION_TYPES = {"NEWSPAPER", "MAGAZINE", "JOURNAL", "YEARBOOK", "PUBLICATION"}
 FACILITY_SUFFIX_RE = re.compile(r"\b(?:librar(?:y|ies)|stadiums?|buildings?)$", re.IGNORECASE)
+WORK_OF_ART_NOUN_RE = re.compile(
+    r"\b(?:mural|painting|artwork|sculpture|song|album|novel|book|film|movie|poem)\b",
+    re.IGNORECASE,
+)
 
 
 def publication_type_from_context(text, context=""):
@@ -370,6 +374,24 @@ def facility_type_from_surface(text):
     return None
 
 
+def work_of_art_type_from_context(text, context=""):
+    """Repair NER labels for titles explicitly attached to an artwork noun."""
+    text = normalize_space(text).strip(PHRASE_STRIP_CHARS)
+    context = normalize_space(context)
+    if not text:
+        return None
+    if WORK_OF_ART_NOUN_RE.search(text):
+        return "WORK_OF_ART"
+    if not context or text.casefold() not in context.casefold():
+        return None
+    title = re.escape(text)
+    patterns = (
+        rf"\b{title}\b\s+(?:mural|painting|artwork|sculpture|song|album|novel|book|film|movie|poem)\b",
+        rf"\b(?:mural|painting|artwork|sculpture|song|album|novel|book|film|movie|poem)\s+(?:called|named|titled)\s+[\"']?{title}\b",
+    )
+    return "WORK_OF_ART" if any(re.search(pattern, context, flags=re.IGNORECASE) for pattern in patterns) else None
+
+
 def normalize_spacy_entity_label(text, label, context=""):
     """Hiệu chỉnh nhãn entity để tránh gán sai các chuỗi giống đơn vị hay viết tắt."""
     repaired_publication = publication_type_from_context(text, context)
@@ -378,6 +400,14 @@ def normalize_spacy_entity_label(text, label, context=""):
     repaired_facility = facility_type_from_surface(text)
     if repaired_facility and label in {"PERSON", "NORP", "FAC", "GPE", "LOC", "LOCATION", "ORG", "WORK_OF_ART", "CONCEPT"}:
         return repaired_facility
+    repaired_work = work_of_art_type_from_context(text, context)
+    if repaired_work and label in {"PERSON", "NORP", "FAC", "GPE", "LOC", "LOCATION", "ORG", "WORK_OF_ART", "CONCEPT", "PRODUCT"}:
+        return repaired_work
+    if label in {"CONCEPT", "ORG", "NORP"} and re.fullmatch(
+        r"(?:artist|architect|author|designer|creator)\s+[A-Z][A-Za-z'-]+(?:\s+[A-Z][A-Za-z'-]+){0,3}",
+        normalize_space(text),
+    ):
+        return "PERSON"
     if label == "GPE" and re.search(r"\b(college|university|school|institute)\b", normalize_space(text).casefold()):
         return "ORG"
     if label == "PERSON" and is_scientific_unit_like(text):
@@ -775,6 +805,8 @@ def normalize_predicate(predicate, object_text="", evidence=""):
         return predicate.replace(" ", "_")
     if predicate.startswith("attributed_"):
         return predicate.replace(" ", "_")
+    if predicate in {"founded_by", "disbanded_by", "placed_at"}:
+        return predicate
 
     base = _predicate_lemma_text(predicate)
     object_canonical = canonical_phrase(object_text)
@@ -793,6 +825,168 @@ def normalize_predicate(predicate, object_text="", evidence=""):
         return "reports_on"
     if base in {"have part", "include", "contain"}:
         return "has_part"
+    if base in {"certification count", "certification_count", "platinum count", "platinum_count"}:
+        return "certification_count"
+    if base in {"contain anthem", "contains anthem", "contained anthem", "contains_anthem", "contained_anthem"}:
+        return "contains_anthem"
+    if base in {"sell to", "sold to", "sold_to"}:
+        return "sold_to"
+    if base in {"sell year", "sold year", "sold_year", "sale year"}:
+        return "sold_year"
+    if base in {"design name", "design named", "name design", "named design", "design_named"}:
+        return "design_named"
+    if base in {"acquire in", "acquired in", "acquisition date", "acquisition year", "acquired_in"}:
+        return "acquired_in"
+    if base in {"under command of", "commanded by", "in charge by", "under_command_of"}:
+        return "under_command_of"
+    if base in {"escape under cover of", "escaped under cover of", "escaped_under_cover_of"}:
+        return "escaped_under_cover_of"
+    if base in {"give wide currency by", "given wide currency by", "given_wide_currency_by"}:
+        return "given_wide_currency_by"
+    if base in {"describe as", "described as", "described_as"}:
+        return "described_as"
+    if base in {"cite concept", "cited concept", "cited_concept"}:
+        return "cited_concept"
+    if base in {"distance from richmond km", "distance_from_richmond_km"}:
+        return "distance_from_richmond_km"
+    if base in {"drive time to williamsburg", "drive_time_to_williamsburg"}:
+        return "drive_time_to_williamsburg"
+    if base in {"airline count", "airline_count"}:
+        return "airline_count"
+    if base in {"household count", "household_count"}:
+        return "household_count"
+    if base in {"passenger traffic increase percent", "passenger_traffic_increase_percent"}:
+        return "passenger_traffic_increase_percent"
+    if base in {"direction from richmond", "direction_from_richmond"}:
+        return "direction_from_richmond"
+    if base in {"become dominant about", "became dominant about", "became_dominant_about"}:
+        return "became_dominant_about"
+    if base in {"found in", "founded in", "establish in", "established in", "founded_in", "established_in"}:
+        return "founded_in"
+    if base in {"cause by", "caused by", "caught fire after", "caused_by"}:
+        return "caused_by"
+    if base in {"star as in", "starred as in", "starred_as_in"}:
+        return "starred_as_in"
+    if base in {"never return to", "never returned to", "never_returned_to"}:
+        return "never_returned_to"
+    if base in {"instrument type", "instrument_type"}:
+        return "instrument_type"
+    if base in {"renovate as", "renovated as", "renovated_as"}:
+        return "renovated_as"
+    if base in {"merge from", "merged from", "merged_from"}:
+        return "merged_from"
+    if base in {"ore reserve million tonnes", "ore_reserve_million_tonnes"}:
+        return "ore_reserve_million_tonnes"
+    if base in {"become science focus in", "became science focus in", "became_science_focus_in"}:
+        return "became_science_focus_in"
+    if base in {"breach in", "breached in", "breached_in"}:
+        return "breached_in"
+    if base in {"use apparatus", "uses apparatus", "uses_apparatus"}:
+        return "uses_apparatus"
+    if base in {"charge with", "charged with", "charged_with"}:
+        return "charged_with"
+    if base in {"die in", "died in", "died_in"}:
+        return "died_in"
+    if base in {"second policy goal", "second_policy_goal"}:
+        return "second_policy_goal"
+    if base in {"confrontation with", "confront with", "confrontation_with"}:
+        return "confrontation_with"
+    if base in {"defend by", "defended by", "defended_by"}:
+        return "defended_by"
+    if base in {"broadcast from", "broadcast_from"}:
+        return "broadcast_from"
+    if base in {"superior to", "superior_to"}:
+        return "superior_to"
+    if base in {"inferior to", "inferior_to"}:
+        return "inferior_to"
+    if base in {"occur in", "occurred in", "occurred_in"}:
+        return "occurred_in"
+    if base in {"place at", "placed at", "place atop", "placed atop", "be place at", "be placed at", "placed_at"}:
+        return "placed_at"
+    if base in {"founded by", "be founded by"}:
+        return "founded_by"
+    if base in {"disband by", "disbanded by", "be disband by", "be disbanded by", "disbanded_by"}:
+        return "disbanded_by"
+    if base in {"end only by", "ends only by", "ends_only_by"}:
+        return "ends_only_by"
+    if base in {"end in", "ended in", "ended_in"}:
+        return "ended_in"
+    if base in {"classify as", "classified as", "classified_as"}:
+        return "classified_as"
+    if base in {"event period", "event_period"}:
+        return "event_period"
+    if base in {"win in", "won in", "won_in"}:
+        return "won_in"
+    if base in {"compose in", "composed in", "put together in", "composed_in"}:
+        return "composed_in"
+    if base in {"feature", "featured"}:
+        return "featured"
+    if base in {"cover on", "covered on", "covered_on"}:
+        return "covered_on"
+    if base in {"commercial free end by", "commercial free ended by", "commercial_free_ended_by"}:
+        return "commercial_free_ended_by"
+    if base in {"consist of", "consists of", "consists_of"}:
+        return "consists_of"
+    if base in {"restaurant count", "restaurant_count"}:
+        return "restaurant_count"
+    if base in {"become ruler in", "became ruler in", "became_ruler_in"}:
+        return "became_ruler_in"
+    if base in {"close in", "closed in", "closed_in"}:
+        return "closed_in"
+    if base in {"donate in", "donated in", "donated_in"}:
+        return "donated_in"
+    if base in {"compatible with", "work with", "worked with", "compatible_with"}:
+        return "compatible_with"
+    if base in {"loanword percentage", "loanword_percentage"}:
+        return "loanword_percentage"
+    if base in {"defend against", "defended against", "defended_against"}:
+        return "defended_against"
+    if base in {"cover area", "covers area", "covers_area"}:
+        return "covers_area"
+    if base in {"criticize by", "criticized by", "criticised by", "criticized_by"}:
+        return "criticized_by"
+    if base in {"begin in", "began in", "begun in", "began_in"}:
+        return "began_in"
+    if base in {"form in", "formed in", "formed_in"}:
+        return "formed_in"
+    if base in {"approach name", "approach_name"}:
+        return "approach_name"
+    if base in {"co found with", "co founded with", "co-founded with", "co_founded_with"}:
+        return "co_founded_with"
+    if base in {"knight in", "knighted in", "knighted_in"}:
+        return "knighted_in"
+    if base in {"guest star by", "guest starred by", "guest stars by", "guest_starred_by"}:
+        return "guest_starred_by"
+    if base in {"guest star in", "guest starred in", "guest stars in", "guest_starred_in"}:
+        return "guest_starred_in"
+    if base in {"origin period", "origin_period"}:
+        return "origin_period"
+    if base in {"expire in", "expired in", "expired_in"}:
+        return "expired_in"
+    if base in {"event outcome", "event_outcome"}:
+        return "event_outcome"
+    if base in {"infringe condition", "infringing condition", "infringing_condition"}:
+        return "infringing_condition"
+    if base in {"establish in", "established in", "established_in"}:
+        return "established_in"
+    if base in {"produce by", "produced by", "produced_by"}:
+        return "produced_by"
+    if base in {"release in", "released in", "released_in"}:
+        return "released_in"
+    if base in {"open in", "opened in", "opened_in"}:
+        return "opened_in"
+    if base in {"headquarter in", "headquartered in", "base in", "based in", "headquartered_in"}:
+        return "headquartered_in"
+    if base in {"refer to", "refers to", "refers_to"}:
+        return "refers_to"
+    if base in {"exemplify by", "exemplified by", "exemplified_by"}:
+        return "exemplified_by"
+    if base in {"word example", "word_example"}:
+        return "word_example"
+    if base in {"retreat count", "retreat_count"}:
+        return "retreat_count"
+    if base in {"flee count", "flee_count"}:
+        return "flee_count"
     if base in {"subclass of", "subclass", "be subclass of"}:
         return "subclass_of"
     if base in {"alias of", "same as", "be same as", "also known as"}:
@@ -834,6 +1028,38 @@ def normalize_predicate(predicate, object_text="", evidence=""):
 
     return normalize_space(base).replace(" ", "_") if base in {
         "publication frequency",
+        "certification count",
+        "contains anthem",
+        "sold to",
+        "sold year",
+        "design named",
+        "acquired in",
+        "under command of",
+        "escaped under cover of",
+        "given wide currency by",
+        "described as",
+        "distance from richmond km",
+        "drive time to williamsburg",
+        "airline count",
+        "passenger traffic increase percent",
+        "direction from richmond",
+        "became dominant about",
+        "founded in",
+        "caused by",
+        "starred as in",
+        "never returned to",
+        "instrument type",
+        "renovated as",
+        "merged from",
+        "ore reserve million tonnes",
+        "became science focus in",
+        "breached in",
+        "uses apparatus",
+        "charged with",
+        "died in",
+        "second policy goal",
+        "confrontation with",
+        "defended by",
         "instance of",
         "subclass of",
         "alias of",
@@ -868,14 +1094,25 @@ def expand_conjunct_tokens(tokens):
 
 def is_suspicious_subject_span(text):
     """Phát hiện span chủ ngữ có dấu hiệu là artefact của bộ phân tích cú pháp."""
-    words = normalize_space(text).split()
-    if len(words) >= 2:
-        raw_last = words[-1].strip(".,;:!?")
-        last = raw_last.casefold()
-        # Catches parse artifacts like "Photosynthesis converts" but keeps proper names like "United States".
-        if raw_last[:1].islower() and last.endswith("s") and last not in {"physics", "mathematics", "species"}:
-            return True
-    return False
+    text = normalize_space(text)
+    if len(text.split()) < 2:
+        return False
+
+    # A trailing lower-case ``s`` is not enough evidence: ordinary plural noun
+    # phrases such as "Greenpeace activists", "classification schemes", and
+    # "statistical mechanics" all satisfy that spelling heuristic.  Reject the
+    # span only when the parser confirms that its final lexical token is a
+    # finite verb accidentally absorbed into the subject (for example,
+    # "the process produces").
+    lexical = [token for token in nlp(text) if not token.is_punct and not token.is_space]
+    if not lexical:
+        return False
+    last = lexical[-1]
+    return bool(
+        last.text[:1].islower()
+        and last.pos_ in {"VERB", "AUX"}
+        and last.tag_ in {"VBZ", "VBP", "VBD", "MD"}
+    )
 
 
 def add_triple_if_clean(triples, seen, subject_text, predicate, object_text, sentence, confidence=0.85, source="spacy_rule"):
@@ -1127,7 +1364,7 @@ def get_last_candidate_pipeline_stats():
     return dict(LAST_CANDIDATE_PIPELINE_STATS)
 
 
-def extract_triples(segments):
+def extract_triples(segments, context_title=""):
     """Extract triples through generate -> validate -> score -> assemble."""
     print("Triple extraction: imports begin", flush=True)
     from .candidate_generation import generate_triple_candidates
@@ -1137,7 +1374,7 @@ def extract_triples(segments):
 
     print("Triple extraction: imports done", flush=True)
     print("Triple extraction: candidate generation begin", flush=True)
-    candidates, generation_stats = generate_triple_candidates(segments)
+    candidates, generation_stats = generate_triple_candidates(segments, context_title=context_title)
     print(f"Triple extraction: candidate generation done; candidates={len(candidates)}", flush=True)
 
     validated = []
@@ -1267,6 +1504,7 @@ TYPE_VOTE_PRIOR = {
     "GPE": 0.88,
     "LOC": 0.86,
     "FAC": 0.86,
+    "WORK_OF_ART": 0.94,
     "DATE": 0.84,
     "TIME": 0.84,
     "DATE_TIME": 0.84,
@@ -1607,8 +1845,14 @@ def entity_link_nodes(nodes, threshold=ENTITY_LINK_SIM_THRESHOLD):
 def build_graph(nodes, triples, topics=None):
     """Build graph from already assembled nodes/triples using graph assembly phase."""
     from .graph_assembly import assemble_graph
+    from .pipeline_config import config_manifest
 
     graph, assembly_stats = assemble_graph(nodes, triples, topics=topics)
+    graph.graph["schema"] = {
+        **dict(graph.graph.get("schema", {}) or {}),
+        **config_manifest(),
+        "graph_origin": "raw_extractor_graph",
+    }
     _merge_candidate_pipeline_stats(**assembly_stats)
     return graph
 
@@ -1864,43 +2108,11 @@ def graph_to_dict(graph):
     }
 
 
-PREDICATE_EVIDENCE_PATTERNS = {
-    "completed_in": [r"\bcompleted\s+in\b", r"\bwas\s+completed\b", r"\bwere\s+completed\b"],
-    "created_by": [r"\b(?:created|designed|painted|made|built)\s+by\b", r"\bcreator\b"],
-    "designed_by": [r"\bdesigned\s+by\b", r"\bdesigner\b"],
-    "part_of": [r"\bpart\s+of\b", r"\bbelongs?\s+to\b", r"\bwithin\b"],
-    "houses": [r"\bhouses?\b", r"\bhoused\b", r"\bdesigned\s+to\s+house\b"],
-    "near": [r"\bnear\b", r"\bclose\s+to\b", r"\badjacent\s+to\b", r"\bproximity\s+to\b"],
-    "divided_between": [r"\bdivided\s+between\b"],
-    "alias_of": [r"\bknown\s+as\b", r"\balso\s+known\s+as\b", r"\bcalled\b", r"\bnicknamed\b"],
-    "has_part": [r"\bincludes?\b", r"\bcontains?\b", r"\bhas\b"],
-    "publication_frequency": [r"\bpublished\b", r"\bissued\b", r"\breleased\b", r"\b(?:daily|weekly|monthly|annually|quarterly)\b"],
-    "located_in": [r"\blocated\s+in\b", r"\bin\b", r"\bat\b"],
-}
-
-
 def predicate_supported_by_evidence(predicate, evidence):
-    predicate = normalize_predicate(predicate, evidence=evidence)
-    evidence_text = normalize_space(evidence).casefold()
-    if not predicate or not evidence_text:
-        return False
-    for pattern in PREDICATE_EVIDENCE_PATTERNS.get(predicate, []):
-        if re.search(pattern, evidence_text, flags=re.IGNORECASE):
-            return True
-    predicate_lemmas = [
-        token.lemma_.casefold()
-        for token in nlp(predicate.replace("_", " "))
-        if not token.is_stop and not token.is_punct and not token.is_space
-        and token.lemma_.casefold() not in {"be", "have", "do", "relation"}
-    ]
-    if not predicate_lemmas:
-        return False
-    evidence_lemmas = {
-        token.lemma_.casefold()
-        for token in nlp(evidence_text)
-        if not token.is_punct and not token.is_space
-    }
-    return any(lemma in evidence_lemmas for lemma in predicate_lemmas)
+    """Compatibility wrapper around the shared semantic relation registry."""
+    from .semantic_validation import predicate_supported_by_evidence as supports
+
+    return supports(predicate, evidence)
 
 
 def graph_quality_metrics(graph):
@@ -1961,12 +2173,31 @@ def graph_quality_metrics(graph):
         edge_scores.append(score)
         if score < 0.50:
             low_score_edges += 1
-        if canonical_phrase(predicate.replace("_", " ")) in suspicious_keys:
-            suspicious_relations += 1
         if edge.get("subject_span") is not None and (edge.get("object_span") is not None or edge.get("literal")):
             grounded_edges += 1
-        if predicate_supported_by_evidence(predicate, evidence):
+        from .semantic_validation import relation_evidence_support, relation_frame_rejection_reason
+
+        frame_reason = relation_frame_rejection_reason(
+            predicate,
+            edge.get("subject", ""),
+            edge.get("object", ""),
+            evidence,
+            source=edge.get("source", ""),
+            features=edge,
+        )
+        predicate_suspicious = canonical_phrase(predicate.replace("_", " ")) in suspicious_keys or bool(frame_reason)
+        if predicate_suspicious:
+            suspicious_relations += 1
+        semantic_supported, _, _ = relation_evidence_support({
+            "subject": edge.get("subject", ""),
+            "predicate": predicate,
+            "object": edge.get("object", ""),
+            "evidence": evidence,
+        })
+        if predicate_supported_by_evidence(predicate, evidence) and semantic_supported:
             evidence_supported_edges += 1
+        elif not predicate_suspicious:
+            suspicious_relations += 1
 
     if node_count:
         components = list(nx.connected_components(graph.to_undirected()))

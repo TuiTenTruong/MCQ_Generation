@@ -6,6 +6,7 @@ from dataclasses import asdict, dataclass, field
 import json
 from pathlib import Path
 
+from .pipeline_config import get_pipeline_config, relation_entry, source_reliability
 from .preprocess import normalize_space
 
 
@@ -41,16 +42,24 @@ class Claim:
 
 
 def load_claim_schema():
+    config = get_pipeline_config()
+    claim_config = config.get("claim", {}) or {}
     try:
         with open(SCHEMA_PATH, "r", encoding="utf-8") as file:
-            return json.load(file)
+            schema = json.load(file)
     except FileNotFoundError:
-        return {
+        schema = {
             "version": "inline_fallback",
             "relations": {},
             "literal_types": ["DATE_TIME", "FREQUENCY", "NUMBER"],
-            "claim_thresholds": {"accepted": 0.35, "uncertain": 0.25},
+            "claim_thresholds": {},
         }
+    schema["claim_thresholds"] = {
+        "accepted": float(claim_config.get("accepted_threshold", 0.35)),
+        "uncertain": float(claim_config.get("uncertain_threshold", 0.25)),
+    }
+    schema["unknown_relation_prior"] = float(claim_config.get("unknown_relation_prior", 0.25))
+    return schema
 
 
 def _canonical_key(text):
@@ -64,6 +73,14 @@ def _predicate_schema_key(predicate):
 
 
 def _relation_schema_entry(predicate, schema):
+    registry_entry = relation_entry(predicate)
+    if not registry_entry.get("open_relation"):
+        return {
+            **registry_entry,
+            "base_weight": float(registry_entry.get("manual_prior", registry_entry.get("base_weight", 0.75))),
+            "mcq_enabled": bool(registry_entry.get("mcq_enabled", True)),
+        }
+
     relations = schema.get("relations", {}) or {}
     key = _predicate_schema_key(predicate)
     if key in relations:
@@ -71,18 +88,17 @@ def _relation_schema_entry(predicate, schema):
     alias_map = {
         "INSTANCE_OF": "IS_A",
         "SUBCLASS_OF": "IS_A",
-        "CREATED_BY": "USES",
-        "CREATOR": "USES",
-        "HOUSES": "PART_OF",
-        "COMPLETED_IN": "ACHIEVES",
         "KNOWN_AS": "DEFINES",
         "ALIAS_OF": "DEFINES",
-        "DIVIDED_BETWEEN": "PART_OF",
-        "INCEPTION": "ACHIEVES",
-        "PUBLICATION_FREQUENCY": "ACHIEVES",
     }
     mapped = alias_map.get(key)
-    return relations.get(mapped, {"mcq_enabled": True, "base_weight": 0.75})
+    if mapped and mapped in relations:
+        return relations[mapped]
+    return {
+        **registry_entry,
+        "mcq_enabled": False,
+        "base_weight": float(schema.get("unknown_relation_prior", 0.25)),
+    }
 
 
 def evidence_span_from_triple(triple, doc_id="", sentence_id=""):
@@ -127,6 +143,20 @@ def _source_agreement_score(triple):
     return min(1.0, 0.35 * max(0, len(set(sources)) - 1))
 
 
+def _duplicate_support_score(triple):
+    return min(1.0, 0.25 * max(0, int(triple.get("duplicate_count", 1) or 1) - 1))
+
+
+def _source_family_support_score(triple):
+    features = triple.get("score_features", {}) or {}
+    if "source_reliability" in features:
+        return max(0.0, min(1.0, float(features.get("source_reliability") or 0.0)))
+    if "source_reliability" in triple:
+        return max(0.0, min(1.0, float(triple.get("source_reliability") or 0.0)))
+    reliability, _ = source_reliability(triple.get("source", ""), features)
+    return max(0.0, min(1.0, float(reliability or 0.0)))
+
+
 def _answer_uniqueness_score(triple):
     obj = normalize_space(triple.get("object", ""))
     pred = normalize_space(triple.get("predicate", ""))
@@ -137,6 +167,21 @@ def _answer_uniqueness_score(triple):
     if pred in {"related_to", "associated_with"}:
         return 0.1
     return 0.8 if len(obj.split()) <= 8 else 0.55
+
+
+def _distractor_support_score(triple):
+    valid_count = int(triple.get("valid_distractor_count", triple.get("distractor_count", 0)) or 0)
+    same_type_count = int(triple.get("same_type_candidate_count", triple.get("same_type_distractor_count", 0)) or 0)
+    if valid_count >= 3:
+        return 1.0
+    if valid_count > 0:
+        return min(0.85, 0.25 + 0.20 * valid_count)
+    if same_type_count >= 3:
+        return 0.65
+    if same_type_count > 0:
+        return 0.35
+    obj = normalize_space(triple.get("object", ""))
+    return 0.20 if obj and len(obj.split()) <= 6 else 0.0
 
 
 def _learning_relevance_score(triple, focus_keyphrases=None):
@@ -154,27 +199,39 @@ def _learning_relevance_score(triple, focus_keyphrases=None):
     return max(0.0, min(1.0, gb.keyword_overlap_score(text, focus_keyphrases)))
 
 
-def questionability_score(triple, schema_entry=None, focus_keyphrases=None):
+def questionability_score(triple, schema_entry=None, focus_keyphrases=None, semantic_result=None):
     score = max(0.0, min(1.0, float(triple.get("score", triple.get("confidence", 0.0)) or 0.0)))
     evidence_score = _span_grounding_score(triple)
-    schema_score = 1.0 if (schema_entry or {}).get("mcq_enabled", True) else 0.15
+    schema_entry = schema_entry or {}
+    schema_prior = float(schema_entry.get("manual_prior", schema_entry.get("base_weight", 0.25)) or 0.25)
+    schema_score = schema_prior if schema_entry.get("mcq_enabled", True) else min(0.20, schema_prior)
     if triple.get("negated") or triple.get("modal") or triple.get("attribution") or triple.get("attributed"):
         schema_score = min(schema_score, 0.55)
     answer_score = _answer_uniqueness_score(triple)
-    distractor_proxy = 0.75 if normalize_space(triple.get("object", "")) else 0.0
+    distractor_proxy = _distractor_support_score(triple)
     learning_score = _learning_relevance_score(triple, focus_keyphrases)
-    graph_support = max(_source_agreement_score(triple), min(1.0, 0.25 * int(triple.get("duplicate_count", 1))))
+    graph_support = max(
+        _source_agreement_score(triple),
+        _duplicate_support_score(triple),
+        _source_family_support_score(triple),
+    )
+    if semantic_result is None:
+        from .semantic_validation import relation_evidence_support
+
+        semantic_result = relation_evidence_support(triple)
+    _, _, semantic_support = semantic_result
     return max(0.0, min(1.0, (
-        0.25 * evidence_score
-        + 0.20 * schema_score
+        0.30 * evidence_score
+        + 0.15 * schema_score
         + 0.15 * answer_score
-        + 0.15 * distractor_proxy
+        + 0.05 * distractor_proxy
         + 0.15 * learning_score
         + 0.10 * graph_support
+        + 0.10 * semantic_support
     ) * (0.60 + 0.40 * score)))
 
 
-def _claim_status(triple, q_score, schema_entry, schema):
+def _claim_status(triple, q_score, schema_entry, schema, semantic_result=None):
     thresholds = schema.get("claim_thresholds", {}) or {}
     accepted_threshold = float(thresholds.get("accepted", 0.35))
     uncertain_threshold = float(thresholds.get("uncertain", 0.25))
@@ -187,24 +244,59 @@ def _claim_status(triple, q_score, schema_entry, schema):
         reasons.append("missing_tail")
     if not normalize_space(triple.get("predicate", "")):
         reasons.append("missing_predicate")
-    if schema_entry and not schema_entry.get("mcq_enabled", True):
+    if schema_entry and not schema_entry.get("mcq_enabled", True) and not schema_entry.get("open_relation"):
         reasons.append("relation_not_mcq_enabled")
+    if semantic_result is None:
+        from .semantic_validation import relation_evidence_support
+
+        semantic_result = relation_evidence_support(triple)
+    semantic_supported, semantic_reason, _ = semantic_result
+    if not semantic_supported:
+        reasons.append(semantic_reason or "relation_argument_not_supported")
     if q_score < accepted_threshold:
         reasons.append("low_questionability_score")
     if reasons:
-        return ("uncertain" if q_score >= uncertain_threshold and "missing_evidence_span" not in reasons else "rejected"), reasons
+        hard_rejection = any(reason in reasons for reason in {
+            "missing_evidence_span",
+            "missing_head",
+            "missing_tail",
+            "missing_predicate",
+            "unresolved_deictic_argument",
+            "trailing_function_argument",
+            "argument_not_verbatim_in_evidence",
+            "incomplete_or_spurious_relation",
+            "relation_marker_missing",
+            "generic_relation_object",
+            "agent_argument_not_supported",
+            "completion_value_not_supported",
+            "alias_argument_not_supported",
+            "adornment_marker_missing",
+            "adornment_subject_incomplete",
+            "adornment_object_incomplete",
+        })
+        return ("rejected" if hard_rejection or q_score < uncertain_threshold else "uncertain"), reasons
     return "accepted", []
 
 
 def build_claim_store(triples, focus_keyphrases=None, doc_id=""):
+    from .semantic_validation import relation_evidence_support
+
     schema = load_claim_schema()
     merged = {}
     order = []
     for index, triple in enumerate(triples):
         triple = dict(triple)
         schema_entry = _relation_schema_entry(triple.get("predicate", ""), schema)
-        q_score = questionability_score(triple, schema_entry=schema_entry, focus_keyphrases=focus_keyphrases)
-        status, reasons = _claim_status(triple, q_score, schema_entry, schema)
+        semantic_result = relation_evidence_support(triple)
+        q_score = questionability_score(
+            triple,
+            schema_entry=schema_entry,
+            focus_keyphrases=focus_keyphrases,
+            semantic_result=semantic_result,
+        )
+        status, reasons = _claim_status(
+            triple, q_score, schema_entry, schema, semantic_result=semantic_result
+        )
         key = claim_semantic_key(triple)
         if key not in merged:
             claim_id = f"claim_{len(order) + 1:04d}"

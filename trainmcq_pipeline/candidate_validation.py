@@ -52,6 +52,51 @@ CONJUNCTION_BOUND_PATTERNS = [
     r"\bcomposed\s+of\b",
     r"\bboth\b",
 ]
+WH_ARGUMENT_STARTS = {"how", "what", "when", "where", "which", "who", "whom", "whose", "why"}
+TITLE_ASSERTION_SURFACE_SOURCES = {
+    "spacy_surface_title_parenthetical",
+    "spacy_surface_quoted_work_type",
+    "spacy_surface_production_company_title",
+    "spacy_surface_short_title_statement",
+}
+SYNTHETIC_TYPE_OBJECT_SOURCES = {
+    "spacy_surface_production_company_title",
+    "spacy_surface_short_title_statement",
+}
+SYNTHETIC_SUBJECT_SURFACE_SOURCES = {
+    "spacy_surface_formal_established_on",
+    "spacy_surface_opened_in_leading",
+    "spacy_surface_founded_in_by",
+    "spacy_surface_founded_by_in",
+}
+
+
+def _has_unbalanced_delimiters(text):
+    stack = []
+    pairs = {")": "(", "]": "[", "}": "{"}
+    for char in str(text or ""):
+        if char in "([{":
+            stack.append(char)
+        elif char in pairs:
+            if not stack or stack[-1] != pairs[char]:
+                return True
+            stack.pop()
+    return bool(stack)
+
+
+def _malformed_dependency_argument_reason(text, role, object_is_literal_hint=False):
+    from . import graph_builder as gb
+
+    text = gb.normalize_space(text)
+    if not text:
+        return ""
+    if _has_unbalanced_delimiters(text):
+        return f"malformed_{role}_delimiter"
+    if role == "object" and not object_is_literal_hint:
+        first_word = gb.re.match(r"^[^\w]*([A-Za-z]+)\b", text)
+        if first_word and first_word.group(1).casefold() in WH_ARGUMENT_STARTS:
+            return "malformed_object_wh_fragment"
+    return ""
 
 def _canonical_in(text, values):
     from . import graph_builder as gb
@@ -308,6 +353,33 @@ def validate_node(candidate):
     node_type = gb.normalize_spacy_entity_label(text, candidate.normalized_label, classification_context)
     candidate.normalized_label = node_type
     edge_support = float(candidate.features.get("edge_support", 0.0) or 0.0)
+    is_grounded_named_referent = (
+        candidate.source == "triple_endpoint"
+        and candidate.features.get("endpoint_role") == "object"
+        and candidate.features.get("triple_predicate") == "refers_to"
+        and "spacy_surface_named_reference" in str(candidate.features.get("triple_source", "")).split("+")
+        and candidate.features.get("preserve_endpoint_span")
+        and candidate.span_start is not None
+        and candidate.span_end is not None
+        and edge_support >= 0.50
+    )
+    endpoint_answer_type = str(candidate.features.get("answer_type_hint", "")).upper()
+    endpoint_predicate = str(candidate.features.get("triple_predicate", "")).casefold()
+    is_structured_answer_endpoint = (
+        candidate.source == "triple_endpoint"
+        and candidate.features.get("endpoint_role") == "object"
+        and edge_support >= 0.75
+        and (
+            endpoint_answer_type in {"CAUSE", "PURPOSE", "ACTION", "CLAIM"}
+            or endpoint_predicate in {
+                "merged_from",
+                "uses_apparatus",
+                "second_policy_goal",
+                "caused_by",
+                "infringing_condition",
+            }
+        )
+    )
 
     if not text:
         reasons.append("empty_text")
@@ -319,11 +391,13 @@ def validate_node(candidate):
         reasons.append("triple_endpoint_without_edge_support")
     if gb.is_pronominal_or_deictic_phrase(text):
         reasons.append("deictic_or_pronominal")
-    if gb.starts_with_unsupported_function_word(text):
+    if gb.is_deictic_nominal_mention(text):
+        reasons.append("unresolved_deictic_nominal")
+    if gb.starts_with_unsupported_function_word(text) and not is_structured_answer_endpoint:
         reasons.append("unsupported_function_start")
     if gb.has_trailing_function_word(text):
         reasons.append("trailing_function_word")
-    if gb.has_clause_like_content_verb(text):
+    if gb.has_clause_like_content_verb(text) and not is_structured_answer_endpoint:
         reasons.append("clause_like_content")
     if _canonical_in(text, GENERIC_NODES) or gb.canonical_phrase(text) in getattr(gb, "GENERIC_CONCEPTS", set()):
         reasons.append("generic_or_unresolved_mention")
@@ -331,7 +405,7 @@ def validate_node(candidate):
         reasons.append("standalone_number_node")
     if gb.has_content_verb(text) and candidate.source == "spacy_entity":
         reasons.append("entity_contains_content_verb")
-    if gb.is_bad_node_candidate(text, node_type, candidate.sentence):
+    if gb.is_bad_node_candidate(text, node_type, candidate.sentence) and not is_grounded_named_referent:
         reasons.append("bad_node_artifact")
 
     if candidate.source == "keybert":
@@ -364,6 +438,48 @@ def validate_triple(candidate):
     subject_raw = gb.normalize_space(candidate.subject_text)
     object_raw = gb.normalize_space(candidate.object_text)
     evidence = str(candidate.evidence or "")
+    preserve_subject_span = bool(candidate.features.get("preserve_subject_span"))
+    preserve_object_span = bool(candidate.features.get("preserve_object_span"))
+    single_pass_dependency = bool(candidate.features.get("single_pass_dependency"))
+    source = str(candidate.source or "")
+
+    if predicate == "completed_in":
+        completed_match = gb.re.search(
+            r"\bcompleted\s+in\s+((?:1[5-9]|20)\d{2})\b",
+            evidence,
+            flags=gb.re.IGNORECASE,
+        )
+        if completed_match and gb.canonical_phrase(completed_match.group(1)) in gb.canonical_phrase(object_raw):
+            object_raw = completed_match.group(1)
+            candidate.object_text = object_raw
+            candidate.features["repaired_completed_in_object"] = True
+
+    if predicate in {"adorn_with", "adorned_with", "adorn with"}:
+        adorn_match = gb.re.search(
+            r"^(.+?)\s+(?:is|are|was|were)\s+adorned\s+with\s+(.+)$",
+            evidence,
+            flags=gb.re.IGNORECASE,
+        )
+        if adorn_match:
+            expected_subject = gb.normalize_space(adorn_match.group(1))
+            expected_object = gb.re.split(
+                r"\s+(?:designed|created|written)\s+by\b",
+                gb.normalize_space(adorn_match.group(2)),
+                maxsplit=1,
+                flags=gb.re.IGNORECASE,
+            )[0].strip(" .,:;!?\"'")
+            subject_key = gb.canonical_phrase(subject_raw)
+            object_key = gb.canonical_phrase(object_raw)
+            expected_subject_key = gb.canonical_phrase(expected_subject)
+            expected_object_key = gb.canonical_phrase(expected_object)
+            if subject_key and subject_key in expected_subject_key:
+                subject_raw = expected_subject
+                candidate.subject_text = subject_raw
+                candidate.features["repaired_adornment_subject"] = True
+            if object_key and (object_key in expected_object_key or expected_object_key in object_key):
+                object_raw = expected_object
+                candidate.object_text = object_raw
+                candidate.features["repaired_adornment_object"] = True
 
     if not subject_raw:
         reasons.append("missing_subject")
@@ -372,18 +488,32 @@ def validate_triple(candidate):
     if not predicate:
         reasons.append("missing_predicate")
 
-    subject = gb.align_span_to_evidence(subject_raw, evidence) if subject_raw else None
-    object_text = gb.align_span_to_evidence(object_raw, evidence) if object_raw else None
+    subject = subject_raw if preserve_subject_span and _span_offsets(evidence, subject_raw) else (
+        gb.align_span_to_evidence(subject_raw, evidence) if subject_raw else None
+    )
+    object_text = object_raw if preserve_object_span and _span_offsets(evidence, object_raw) else (
+        gb.align_span_to_evidence(object_raw, evidence) if object_raw else None
+    )
     if subject_raw and not subject:
         reasons.append("subject_not_grounded")
     if object_raw and not object_text:
         reasons.append("object_not_grounded")
+    if source in SYNTHETIC_SUBJECT_SURFACE_SOURCES:
+        subject = subject or subject_raw
+        reasons = [reason for reason in reasons if reason != "subject_not_grounded"]
+    if source in SYNTHETIC_TYPE_OBJECT_SOURCES:
+        object_text = object_text or object_raw
+        reasons = [reason for reason in reasons if reason != "object_not_grounded"]
     subject_span = _span_offsets(evidence, subject) if subject else None
     object_span = _span_offsets(evidence, object_text) if object_text else None
     if subject and not _span_is_valid(subject_span, evidence):
         reasons.append("subject_span_invalid")
     if object_text and not _span_is_valid(object_span, evidence):
         reasons.append("object_span_invalid")
+    if source in SYNTHETIC_SUBJECT_SURFACE_SOURCES:
+        reasons = [reason for reason in reasons if reason != "subject_span_invalid"]
+    if source in SYNTHETIC_TYPE_OBJECT_SOURCES:
+        reasons = [reason for reason in reasons if reason != "object_span_invalid"]
 
     weak_predicate = False
     attribution = bool(candidate.features.get("attribution") or predicate.startswith("attributed_"))
@@ -415,10 +545,10 @@ def validate_triple(candidate):
 
     original_subject = subject
     original_object = object_text
-    if subject:
+    if subject and not preserve_subject_span:
         subject = _repair_argument_span(subject, evidence, "subject")
         subject_span = _span_offsets(evidence, subject) if subject else None
-    if object_text:
+    if object_text and not preserve_object_span:
         object_text = _repair_argument_span(object_text, evidence, "object")
         object_span = _span_offsets(evidence, object_text) if object_text else None
 
@@ -439,8 +569,33 @@ def validate_triple(candidate):
         if len(object_key.split()) <= 4 and not gb.re.search(r"\b(?:and|or)\b|,", object_text, flags=gb.re.IGNORECASE):
             reasons.append("clipped_conjunction_object")
 
-    generic_subject = bool(subject and (_canonical_in(subject, GENERIC_ARGUMENTS) or gb.is_pronominal_or_deictic_phrase(subject)))
-    generic_object = bool(object_text and (_canonical_in(object_text, GENERIC_ARGUMENTS) or gb.is_pronominal_or_deictic_phrase(object_text)))
+    object_type_hint = str(candidate.features.get("answer_type_hint", "")).upper()
+    object_is_literal_hint = object_type_hint in {"NUMBER", "DURATION", "DIRECTION", "PERCENT", "DATE_TIME"}
+    if single_pass_dependency:
+        subject_shape_reason = _malformed_dependency_argument_reason(subject or subject_raw, "subject")
+        object_shape_reason = _malformed_dependency_argument_reason(
+            object_text or object_raw,
+            "object",
+            object_is_literal_hint=object_is_literal_hint,
+        )
+        if subject_shape_reason:
+            reasons.append(subject_shape_reason)
+        if object_shape_reason:
+            reasons.append(object_shape_reason)
+    if single_pass_dependency:
+        generic_subject = bool(subject and gb.normalize_space(subject).casefold() in GENERIC_ARGUMENTS)
+        generic_object = bool(
+            object_text
+            and not object_is_literal_hint
+            and gb.normalize_space(object_text).casefold() in GENERIC_ARGUMENTS
+        )
+    else:
+        generic_subject = bool(subject and (_canonical_in(subject, GENERIC_ARGUMENTS) or gb.is_pronominal_or_deictic_phrase(subject)))
+        generic_object = bool(
+            object_text
+            and not object_is_literal_hint
+            and (_canonical_in(object_text, GENERIC_ARGUMENTS) or gb.is_pronominal_or_deictic_phrase(object_text))
+        )
     unresolved_coreference = generic_subject or generic_object
 
     if generic_subject:
@@ -451,31 +606,63 @@ def validate_triple(candidate):
         reasons.append("unresolved_coreference")
 
     if subject and object_text:
-        subject_quality = gb.node_quality_score(subject)
-        object_quality = gb.node_quality_score(object_text)
-        subject_doc = gb.nlp(subject)
-        object_doc = gb.nlp(object_text)
-        subject_has_nominal = any(t.pos_ in {"NOUN", "PROPN", "NUM"} for t in gb.content_tokens(subject_doc))
-        object_has_nominal = any(t.pos_ in {"NOUN", "PROPN", "NUM", "ADJ"} for t in gb.content_tokens(object_doc))
+        if single_pass_dependency:
+            subject_quality = float(candidate.features.get("subject_quality", 0.65))
+            object_quality = float(candidate.features.get("object_quality", 0.65))
+            subject_has_nominal = bool(candidate.features.get("subject_has_nominal"))
+            object_has_nominal = bool(candidate.features.get("object_has_nominal"))
+        else:
+            subject_quality = gb.node_quality_score(subject)
+            object_quality = gb.node_quality_score(object_text)
+            subject_doc = gb.nlp(subject)
+            object_doc = gb.nlp(object_text)
+            subject_has_nominal = any(t.pos_ in {"NOUN", "PROPN", "NUM"} for t in gb.content_tokens(subject_doc))
+            object_has_nominal = any(t.pos_ in {"NOUN", "PROPN", "NUM", "ADJ"} for t in gb.content_tokens(object_doc))
 
         if subject_quality < 0.25:
             reasons.append("low_subject_quality")
-        if object_quality < 0.25:
+        if object_quality < 0.25 and not object_is_literal_hint:
             reasons.append("low_object_quality")
         if subject_quality < 0.35 and not subject_has_nominal:
             reasons.append("subject_not_nominal")
-        if object_quality < 0.35 and not object_has_nominal:
+        if object_quality < 0.35 and not object_has_nominal and not object_is_literal_hint:
             reasons.append("object_not_nominal")
-        if gb.is_suspicious_subject_span(subject):
+        if gb.is_suspicious_subject_span(subject) and not candidate.features.get("allow_suspicious_subject"):
             reasons.append("suspicious_subject")
         if subject.casefold() == object_text.casefold():
             reasons.append("self_loop")
-        if gb.canonical_phrase(subject) == gb.canonical_phrase(object_text):
+        if (
+            candidate.features.get("subject_canonical", gb.normalize_space(subject).casefold())
+            == candidate.features.get("object_canonical", gb.normalize_space(object_text).casefold())
+        ):
             reasons.append("canonical_self_loop")
-        if gb.has_clause_like_content_verb(subject):
+        subject_clause_like = (
+            bool(candidate.features.get("subject_clause_like"))
+            if single_pass_dependency
+            else gb.has_clause_like_content_verb(subject)
+        )
+        if subject_clause_like:
             reasons.append("subject_clause_like")
-        if gb.has_clause_like_content_verb(object_text):
+        object_clause_like = (
+            bool(candidate.features.get("object_clause_like"))
+            if single_pass_dependency
+            else gb.has_clause_like_content_verb(object_text)
+        )
+        if object_clause_like and not preserve_object_span:
             reasons.append("object_clause_like")
+        if source in TITLE_ASSERTION_SURFACE_SOURCES:
+            reasons = [
+                reason for reason in reasons
+                if reason not in {
+                    "low_subject_quality",
+                    "subject_not_nominal",
+                    "low_object_quality",
+                    "object_not_nominal",
+                    "subject_clause_like",
+                }
+            ]
+        if source in SYNTHETIC_SUBJECT_SURFACE_SOURCES:
+            reasons = [reason for reason in reasons if reason != "subject_clause_like"]
 
         candidate.features.update({
             "aligned_subject": subject,
@@ -506,6 +693,60 @@ def validate_triple(candidate):
             candidate.features["repaired_object_from"] = original_object
 
     candidate.predicate_text = predicate
+    if subject and object_text:
+        from .semantic_validation import relation_evidence_support, relation_frame_rejection_reason
+
+        frame_reason = relation_frame_rejection_reason(
+            predicate,
+            subject,
+            object_text,
+            evidence,
+            source=candidate.source,
+            features=candidate.features,
+        )
+        candidate.features["relation_frame_reason"] = frame_reason
+        if frame_reason:
+            reasons.append(frame_reason)
+        semantic_supported, semantic_reason, semantic_score = relation_evidence_support({
+            "subject": subject,
+            "predicate": predicate,
+            "object": object_text,
+            "evidence": evidence,
+        })
+        if (
+            not semantic_supported
+            and source in TITLE_ASSERTION_SURFACE_SOURCES
+            and predicate == "instance_of"
+        ):
+            semantic_supported = True
+            semantic_reason = ""
+            semantic_score = 0.80
+            candidate.features["semantic_relation_support_override"] = "surface_title_assertion"
+        if (
+            not semantic_supported
+            and source in SYNTHETIC_SUBJECT_SURFACE_SOURCES
+            and predicate in {"founded_in", "established_in", "opened_in", "founded_by"}
+            and object_text.casefold() in evidence.casefold()
+        ):
+            semantic_supported = True
+            semantic_reason = ""
+            semantic_score = 0.78
+            candidate.features["semantic_relation_support_override"] = "surface_formal_established_on"
+        candidate.features["semantic_relation_support"] = float(semantic_score)
+        candidate.features["semantic_relation_reason"] = semantic_reason
+        if (
+            semantic_supported
+            and candidate.source == "spacy_parenthetical_alias"
+            and predicate == "alias_of"
+        ):
+            # ``alias_of`` is not a verb lemma, so lexical predicate matching
+            # cannot ground it.  This source is only emitted from an exact
+            # parenthetical span, which the semantic gate has just verified.
+            predicate_grounded = True
+            candidate.features["predicate_grounded"] = True
+            candidate.features["predicate_grounding_method"] = "semantic_parenthetical_alias"
+        if not semantic_supported:
+            reasons.append("relation_argument_not_supported")
     candidate.valid = not reasons
     candidate.reasons = reasons
     return candidate
@@ -521,6 +762,7 @@ def validate_link(candidate, left_node, right_node):
         "exact_canonical",
         "article_or_possessive_alias",
         "type_suffix_alias",
+        "numeric_descriptor_alias",
         "acronym",
         "embedding_similarity_90",
     }

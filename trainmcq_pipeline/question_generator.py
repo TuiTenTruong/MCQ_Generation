@@ -20,6 +20,7 @@ The exact correct answer is provided as target_answer. Do not choose another ans
 The target_answer must directly answer the generated question, but it is STRICTLY FORBIDDEN to appear in the question text.
 Even partial content words of the target_answer must not be used in the question. For example, if target_answer is 'St Mary's Hospital', do not use 'Hospital' or 'St Mary' in the question.
 Use only the edge and evidence. Do not change target_answer or target_answer_type.
+Preserve the supplied predicate exactly in meaning. Never replace designed_by/created_by/known_as with commissioned, associated, subject, or another unsupported relation.
 Use the required_question_style / required_wh_word when supplied:
 - PERSON -> WHO or WHICH PERSON
 - LOCATION/BODY_OF_WATER/FACILITY -> WHERE or WHICH place/facility/body of water
@@ -59,7 +60,9 @@ FREQUENCY_LITERAL_PATTERN = re.compile(
 
 def contains_technical_label(question):
     """Kiểm tra câu hỏi có chứa nhãn kỹ thuật như ORG, GPE, LOC hay không."""
-    return any(re.search(rf"\b{label}\b", question) for label in TECHNICAL_LABEL_WORDS)
+    if any(re.search(rf"\b{label}\b", question) for label in TECHNICAL_LABEL_WORDS):
+        return True
+    return bool(re.search(r"\b(?:edge|predicate|relation|graph\s+label)\b", question, flags=re.IGNORECASE))
 
 
 def is_probable_person_name(text):
@@ -89,13 +92,22 @@ def infer_fine_answer_type(answer, coarse_type="CONCEPT", question="", evidence=
     publication_type = publication_type_from_context(answer, evidence or question)
     if publication_type:
         return publication_type
+    if is_title_like_name(answer, normalize_space) and re.search(
+        r"\b(university|college|institute|academy|school|agency|company|corporation|department)\b",
+        key,
+    ):
+        return "ORG"
     if re.fullmatch(r"\d{3,4}", answer) or coarse_type in {"DATE", "TIME"}:
         return "DATE_TIME"
     if re.fullmatch(r"\d+(?:\.\d+)?", answer) or coarse_type in {"CARDINAL", "QUANTITY", "PERCENT", "MONEY", "ORDINAL"}:
         return "NUMBER"
     if coarse_type == "FAC" or re.search(r"\b(library|building|stadium|hospital|museum|school|hall|center|centre|station)\b", key):
         return "FACILITY"
-    if coarse_type == "PERSON" or is_probable_person_name(answer):
+    if coarse_type in {"WORK_OF_ART", "PRODUCT", "EVENT"}:
+        return coarse_type
+    if coarse_type == "PERSON" or (
+        coarse_type in {"CONCEPT", "NORP", ""} and is_probable_person_name(answer)
+    ):
         return "PERSON"
 
     if re.search(r"\bwhich\s+(body of water|ocean|sea|river|lake)\b", qkey):
@@ -130,8 +142,6 @@ def infer_fine_answer_type(answer, coarse_type="CONCEPT", question="", evidence=
         return "GROUP"
     if coarse_type == "ORG":
         return "ORG"
-    if coarse_type in {"WORK_OF_ART", "PRODUCT", "EVENT"}:
-        return coarse_type
     return "CONCEPT"
 
 def refine_answer_type(answer, answer_type, evidence):
@@ -360,6 +370,23 @@ def choose_answer_side(edge):
     )
     if edge.get("literal") and object_score >= 0:
         return object_value, object_type, []
+    predicate_key = normalize_space(predicate).casefold().replace(" ", "_")
+    if predicate_key in {"instance_of", "subclass_of"} and object_score >= 0:
+        object_fine = infer_fine_answer_type(object_value, object_type, evidence=evidence)
+        object_doc = nlp(object_value)
+        object_has_verb = any(token.pos_ in {"VERB", "AUX"} for token in object_doc if not token.is_stop)
+        subject_key = normalize_space(subject).casefold()
+        subject_is_descriptor = (
+            subject_key.startswith(("the ", "a ", "an "))
+            or bool(re.search(r"\b(?:oldest|youngest|first|second|third|fourth|fifth|sixth|another)\b", subject_key))
+        )
+        if (
+            object_fine in STATIC_CONTEXT_TYPES
+            and not object_has_verb
+            and not is_weak_answer_span(object_value, object_fine)
+            and (subject_is_descriptor or is_title_like_name(object_value, normalize_space))
+        ):
+            return object_value, object_type, []
     if object_score >= 0:
         candidates.append((object_score, object_value, object_type, []))
 
@@ -387,6 +414,8 @@ QUESTION_VAGUE_PATTERNS = [
 LEAKAGE_SAFE_WORDS = FUNCTION_WORDS | {
     "year", "date", "time", "century", "person", "place", "location", "concept",
     "mechanism", "system", "type", "kind", "part", "group", "law", "area",
+    "institution", "university", "college", "institute", "school", "technical",
+    "organization", "organisation", "company",
 }
 
 
@@ -503,6 +532,11 @@ def validate_question_answer(question_data):
         return False, "WHERE yeu cau anchor la dia diem."
     if first_word == "when" and fine_type != "DATE_TIME":
         return False, "WHEN yeu cau anchor DATE/TIME."
+    from .semantic_validation import question_relation_supported
+
+    relation_supported, relation_reason = question_relation_supported(question_data)
+    if not relation_supported:
+        return False, relation_reason
     return True, "ok"
 
 TEMPLATE_STRIP_CHARS = PHRASE_STRIP_CHARS
@@ -586,6 +620,17 @@ def template_question_candidates(edge, target_answer, target_type, target_fine_t
             questions.append(f"What is {subject_context} also known as?")
         elif subject.casefold() == answer_key:
             questions.append(f"What is also known as {object_context}?")
+    if predicate in {"instance_of", "subclass_of"}:
+        if obj.casefold() == answer_key:
+            if target_fine_type == "ORG":
+                questions.append(f"Which institution is {subject_context}?")
+                questions.append(f"Which university is {subject_context}?")
+            elif target_fine_type in {"LOCATION", "BODY_OF_WATER", "FACILITY"}:
+                questions.append(f"Where is {subject_context}?")
+            else:
+                questions.append(f"What is {subject_context}?")
+        elif subject.casefold() == answer_key:
+            questions.append(f"What is described as {object_context}?")
     if predicate in {"near", "proximity_to"}:
         if obj.casefold() == answer_key:
             questions.append(f"Which {noun} is near {subject_context}?")
@@ -619,8 +664,6 @@ def template_question_candidates(edge, target_answer, target_type, target_fine_t
         questions.append(f"Which number is associated with {context}?")
     else:
         questions.append(f"What is associated with {context}?")
-        if predicate:
-            questions.append(f"What is linked to {context} by the relation {predicate}?")
 
     # Last-resort generic form; still goes through validation.
     questions.append(f"Which {noun} is associated with the described fact?")
@@ -642,6 +685,9 @@ def generate_template_question(edge, target_answer, target_type, target_aliases,
             "domain": canonical_phrase(edge.get("object", "")),
             "question_source": "template_fallback",
             "qwen_failure_reason": last_reason,
+            "predicate": edge.get("predicate", ""),
+            "subject": edge.get("subject", ""),
+            "object": edge.get("object", ""),
         }
         is_valid, reason = validate_question_answer(result)
         if is_valid:
@@ -649,24 +695,132 @@ def generate_template_question(edge, target_answer, target_type, target_aliases,
     raise ValueError(f"Question-anchor kh?ng h?p l? sau Qwen repair v? template fallback: {last_reason}")
 
 
-def generate_question(edge, max_attempts=4):
-    """Sinh một câu hỏi và đáp án đúng từ một cạnh đồ thị."""
+def build_question_prompt(edge):
+    """Build the structured prompt payload for one graph edge."""
     target_answer, target_type, target_aliases = choose_answer_side(edge)
     target_type = refine_answer_type(target_answer, target_type, edge["evidence"])
     target_fine_type = infer_fine_answer_type(target_answer, target_type, evidence=edge["evidence"])
     required_style = required_question_style_for_answer(target_answer, target_type, target_fine_type)
-    payload = {
+    return {
         **edge,
         "target_answer": target_answer,
         "target_answer_type": target_type,
         "target_fine_answer_type": target_fine_type,
+        "target_aliases": target_aliases,
         "required_question_style": required_style,
     }
+
+
+def _hydrate_question_result(result, edge, payload, source):
+    target_answer = payload["target_answer"]
+    target_type = payload["target_answer_type"]
+    hydrated = dict(result)
+    hydrated["anchor"] = target_answer
+    hydrated["anchor_ner"] = target_type
+    hydrated["anchor_fine_type"] = infer_fine_answer_type(
+        target_answer,
+        target_type,
+        hydrated.get("question", ""),
+        edge["evidence"],
+    )
+    hydrated["anchor_aliases"] = payload.get("target_aliases", [])
+    hydrated["evidence"] = edge["evidence"]
+    hydrated["edge_score"] = edge["score"]
+    hydrated["expected_answer_type"] = expected_answer_type_from_question(hydrated.get("question", ""))
+    hydrated["question_source"] = source
+    hydrated["predicate"] = edge.get("predicate", "")
+    hydrated["subject"] = edge.get("subject", "")
+    hydrated["object"] = edge.get("object", "")
+    if not hydrated.get("domain") or hydrated["domain"].casefold() == "short topic label":
+        hydrated["domain"] = canonical_phrase(edge.get("object", ""))
+    return hydrated
+
+
+def generate_question_candidates(edge, max_candidates=5, max_attempts=4):
+    """Generate and validate multiple candidate questions for an edge."""
+    payload = build_question_prompt(edge)
+    candidates = []
+    last_reason = "unknown"
+    for attempt in range(max_attempts):
+        try:
+            result = call_qwen(
+                QUESTION_SYSTEM_PROMPT,
+                payload,
+                required_keys=("question", "anchor", "anchor_ner", "domain"),
+            )
+        except Exception as error:
+            last_reason = str(error)
+            break
+        if result.get("anchor", "").casefold() != payload["target_answer"].casefold():
+            last_reason = "Qwen did not preserve target_answer exactly."
+        else:
+            hydrated = _hydrate_question_result(result, edge, payload, "qwen")
+            is_valid, reason = validate_question_answer(hydrated)
+            hydrated["validation_passed"] = bool(is_valid)
+            hydrated["validation_reason"] = reason
+            candidates.append(hydrated)
+            if len(candidates) >= max_candidates:
+                break
+            last_reason = reason
+        payload["previous_attempt"] = result
+        payload["validation_error"] = last_reason
+        payload["repair_instruction"] = repair_instruction_for_error(last_reason, {
+            "anchor": payload["target_answer"],
+            "anchor_ner": payload["target_answer_type"],
+            "anchor_fine_type": payload["target_fine_answer_type"],
+        })
+        payload["attempt_number"] = attempt + 2
+
+    for question in template_question_candidates(
+        edge,
+        payload["target_answer"],
+        payload["target_answer_type"],
+        payload["target_fine_answer_type"],
+    ):
+        if len(candidates) >= max_candidates:
+            break
+        candidate = _hydrate_question_result(
+            {"question": question, "domain": canonical_phrase(edge.get("object", ""))},
+            edge,
+            payload,
+            "template_fallback",
+        )
+        is_valid, reason = validate_question_answer(candidate)
+        candidate["validation_passed"] = bool(is_valid)
+        candidate["validation_reason"] = reason
+        candidates.append(candidate)
+    return candidates
+
+
+def select_best_question(candidates):
+    """Pick the best generated question, preferring validated Qwen output."""
+    valid = [candidate for candidate in candidates if candidate.get("validation_passed")]
+    if valid:
+        return sorted(
+            valid,
+            key=lambda item: (item.get("question_source") != "qwen", -len(item.get("question", ""))),
+        )[0]
+    if candidates:
+        return candidates[0]
+    raise ValueError("No question candidates were generated.")
+
+
+def generate_question(edge, max_attempts=4):
+    """Sinh một câu hỏi và đáp án đúng từ một cạnh đồ thị."""
+    payload = build_question_prompt(edge)
+    target_answer = payload["target_answer"]
+    target_type = payload["target_answer_type"]
+    target_aliases = payload.get("target_aliases", [])
+    target_fine_type = payload["target_fine_answer_type"]
 
     last_reason = "unknown"
     result = {}
     for attempt in range(max_attempts):
-        result = call_qwen(QUESTION_SYSTEM_PROMPT, payload)
+        result = call_qwen(
+            QUESTION_SYSTEM_PROMPT,
+            payload,
+            required_keys=("question", "anchor", "anchor_ner", "domain"),
+        )
         if result.get("anchor", "").casefold() != target_answer.casefold():
             last_reason = "Qwen did not preserve target_answer exactly."
         else:
@@ -678,6 +832,9 @@ def generate_question(edge, max_attempts=4):
             result["edge_score"] = edge["score"]
             result["expected_answer_type"] = expected_answer_type_from_question(result["question"])
             result["question_source"] = "qwen"
+            result["predicate"] = edge.get("predicate", "")
+            result["subject"] = edge.get("subject", "")
+            result["object"] = edge.get("object", "")
             if not result.get("domain") or result["domain"].casefold() == "short topic label":
                 result["domain"] = canonical_phrase(edge["object"])
 

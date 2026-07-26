@@ -14,6 +14,8 @@ import nltk
 import requests
 import spacy
 import torch
+
+from .pipeline_config import get_pipeline_config
 try:
     from keybert import KeyBERT
 except Exception:
@@ -45,6 +47,44 @@ except Exception:
 from transformers import AutoModelForCausalLM, AutoTokenizer, BitsAndBytesConfig
 
 random.seed(42)
+RUNTIME_BACKENDS = {}
+RUNTIME_FALLBACKS = []
+
+
+def _runtime_config():
+    return (get_pipeline_config().get("runtime", {}) or {})
+
+
+def _env_flag(name, default=False):
+    value = os.environ.get(name)
+    if value is None:
+        return bool(default)
+    return str(value).strip().casefold() not in {"0", "false", "no", "off", ""}
+
+
+def _strict_runtime_enabled():
+    return _env_flag("TRAINMCQ_STRICT_RUNTIME", _runtime_config().get("strict_mode", False))
+
+
+def _record_backend(name, backend, model_id="", device="", fallback_reason=""):
+    RUNTIME_BACKENDS[name] = {
+        "backend": backend,
+        "model_id": model_id,
+        "device": device,
+        "fallback_reason": fallback_reason,
+    }
+    if fallback_reason:
+        RUNTIME_FALLBACKS.append({"name": name, "reason": fallback_reason, "backend": backend})
+
+
+def runtime_manifest():
+    return {
+        "runtime_backends": dict(RUNTIME_BACKENDS),
+        "runtime_fallbacks": list(RUNTIME_FALLBACKS),
+        "strict_mode": _strict_runtime_enabled(),
+        "seed": int(get_pipeline_config().get("seed", 42)),
+    }
+
 for _stream in (sys.stdout, sys.stderr):
     try:
         _stream.reconfigure(encoding="utf-8", errors="replace")
@@ -75,12 +115,19 @@ class _EmptyWordNet:
 
 def _load_wordnet():
     if _wordnet is None:
+        _record_backend("wordnet", "empty_fallback", fallback_reason="nltk_wordnet_import_failed")
         return _EmptyWordNet()
     try:
         _wordnet.synsets("test", pos=_wordnet.NOUN)
+        _record_backend("wordnet", "nltk_wordnet", model_id="wordnet")
         return _wordnet
     except LookupError:
         print("WordNet corpus not available; WordNet distractors will be skipped.")
+        _record_backend("wordnet", "empty_fallback", fallback_reason="nltk_wordnet_corpus_missing")
+        return _EmptyWordNet()
+    except Exception as exc:
+        print(f"WordNet could not be loaded ({type(exc).__name__}); WordNet distractors will be skipped.")
+        _record_backend("wordnet", "empty_fallback", fallback_reason=f"nltk_wordnet_load_failed:{type(exc).__name__}")
         return _EmptyWordNet()
 
 
@@ -142,33 +189,70 @@ class SimpleKeywordModel:
 
 
 def load_embedding_model():
-    if SentenceTransformer is None:
-        print("SentenceTransformer unavailable; using hashing embedding fallback.")
+    runtime_config = _runtime_config()
+    strict_mode = _strict_runtime_enabled()
+    allow_fallback = bool(runtime_config.get("allow_hashing_embedding_fallback", True))
+    if _env_flag("TRAINMCQ_FORCE_HASHING_EMBEDDING", False):
+        print("Using hashing embedding fallback by request.")
+        _record_backend(
+            "embedding_model",
+            "hashing_embedding",
+            fallback_reason="forced_by_TRAINMCQ_FORCE_HASHING_EMBEDDING",
+        )
         return HashingEmbeddingModel()
-    model_id = os.environ.get("TRAINMCQ_EMBEDDING_MODEL", "sentence-transformers/all-MiniLM-L6-v2")
+    if SentenceTransformer is None:
+        if strict_mode or not allow_fallback:
+            raise RuntimeError("SentenceTransformer unavailable and hashing fallback is disabled.")
+        print("SentenceTransformer unavailable; using hashing embedding fallback.")
+        _record_backend("embedding_model", "hashing_embedding", fallback_reason="sentence_transformers_import_failed")
+        return HashingEmbeddingModel()
+    model_id = os.environ.get(
+        "TRAINMCQ_EMBEDDING_MODEL",
+        str(runtime_config.get("embedding_model") or "sentence-transformers/all-MiniLM-L6-v2"),
+    )
     allow_downloads = os.environ.get("TRAINMCQ_ALLOW_MODEL_DOWNLOADS") == "1"
     try:
-        if allow_downloads:
-            return SentenceTransformer(model_id)
-        return SentenceTransformer(model_id, local_files_only=True)
+        model = SentenceTransformer(model_id) if allow_downloads else SentenceTransformer(model_id, local_files_only=True)
+        _record_backend("embedding_model", "sentence_transformer", model_id=model_id)
+        return model
     except TypeError:
         try:
-            return SentenceTransformer(model_id, model_kwargs={"local_files_only": not allow_downloads})
+            model = SentenceTransformer(model_id, model_kwargs={"local_files_only": not allow_downloads})
+            _record_backend("embedding_model", "sentence_transformer", model_id=model_id)
+            return model
         except Exception as error:
+            if strict_mode or not allow_fallback:
+                raise RuntimeError(f"SentenceTransformer load failed and hashing fallback is disabled: {error}") from error
             print(f"SentenceTransformer load failed; using hashing embedding fallback: {error}")
+            _record_backend("embedding_model", "hashing_embedding", model_id=model_id, fallback_reason=str(error))
             return HashingEmbeddingModel()
     except Exception as error:
+        if strict_mode or not allow_fallback:
+            raise RuntimeError(f"SentenceTransformer load failed and hashing fallback is disabled: {error}") from error
         print(f"SentenceTransformer load failed; using hashing embedding fallback: {error}")
+        _record_backend("embedding_model", "hashing_embedding", model_id=model_id, fallback_reason=str(error))
         return HashingEmbeddingModel()
 
 
 def load_keyword_model(model):
+    if _env_flag("TRAINMCQ_FORCE_SIMPLE_KEYWORD", False):
+        print("Using simple keyword fallback by request.")
+        _record_backend(
+            "keyword_model",
+            "simple_keyword",
+            fallback_reason="forced_by_TRAINMCQ_FORCE_SIMPLE_KEYWORD",
+        )
+        return SimpleKeywordModel(model)
     if KeyBERT is None:
+        _record_backend("keyword_model", "simple_keyword", fallback_reason="keybert_import_failed")
         return SimpleKeywordModel(model)
     try:
-        return KeyBERT(model=model)
+        keyword = KeyBERT(model=model)
+        _record_backend("keyword_model", "keybert")
+        return keyword
     except Exception as error:
         print(f"KeyBERT load failed; using simple keyword fallback: {error}")
+        _record_backend("keyword_model", "simple_keyword", fallback_reason=str(error))
         return SimpleKeywordModel(model)
 
 

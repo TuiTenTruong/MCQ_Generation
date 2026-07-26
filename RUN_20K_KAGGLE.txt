@@ -1,0 +1,71 @@
+TrainMCQ 20k Kaggle run
+=======================
+
+This package uses the quality_final2 seed and adaptive short contexts:
+
+  - simple QA: usually one answer-evidence sentence
+  - linked/multi-hop QA: answer sentence plus one question-linked support sentence
+  - source questions with missing question marks, bad starts, answer leaks, or excessive length were filtered before sampling
+  - source questions are quality-ranked inside each source/difficulty bucket
+  - light target normalization removes punctuation spacing issues and lowercase starts
+
+It does not restore the full SQuAD/HotpotQA source context for graph extraction.
+
+Upload the latest adaptive-short upload zip to Kaggle. Kaggle will unzip it.
+If your mounted path is:
+
+  /kaggle/input/datasets/nguyenletuanbao2008/newdata
+
+Run the 200-question test first:
+
+  python /kaggle/input/datasets/nguyenletuanbao2008/newdata/kaggle_run_200_test.py --disable-fastcoref
+
+The test writes to:
+
+  /kaggle/working/question_alignment_200_test
+
+If the 200-question test looks good, run the 2,000-question pilot:
+
+  python /kaggle/input/datasets/nguyenletuanbao2008/newdata/kaggle_run_2k_test.py --disable-fastcoref --stop-after-seconds 39600
+
+The pilot writes to:
+
+  /kaggle/working/question_alignment_2k_test
+
+Run one different shard on each Kaggle account:
+
+  python /kaggle/input/datasets/nguyenletuanbao2008/newdata/kaggle_run_20k_shard.py --shard-index 0 --stop-after-seconds 39600
+  python /kaggle/input/datasets/nguyenletuanbao2008/newdata/kaggle_run_20k_shard.py --shard-index 1 --stop-after-seconds 39600
+  python /kaggle/input/datasets/nguyenletuanbao2008/newdata/kaggle_run_20k_shard.py --shard-index 2 --stop-after-seconds 39600
+  python /kaggle/input/datasets/nguyenletuanbao2008/newdata/kaggle_run_20k_shard.py --shard-index 3 --stop-after-seconds 39600
+  python /kaggle/input/datasets/nguyenletuanbao2008/newdata/kaggle_run_20k_shard.py --shard-index 4 --stop-after-seconds 39600
+
+If a session stops before completion, rerun the same shard with:
+
+  python /kaggle/input/datasets/nguyenletuanbao2008/newdata/kaggle_run_20k_shard.py --shard-index 0 --resume-checkpoint --stop-after-seconds 39600
+
+For maximum stability, add `--disable-fastcoref`:
+
+  python /kaggle/input/datasets/nguyenletuanbao2008/newdata/kaggle_run_20k_shard.py --shard-index 0 --disable-fastcoref --stop-after-seconds 39600
+
+Each account writes to:
+
+  /kaggle/working/question_alignment_20k_shard00
+  /kaggle/working/question_alignment_20k_shard01
+  /kaggle/working/question_alignment_20k_shard02
+  /kaggle/working/question_alignment_20k_shard03
+  /kaggle/working/question_alignment_20k_shard04
+
+After each run, check:
+
+  /kaggle/working/question_alignment_20k_shardXX/run_status.json
+
+`complete: true` means that shard finished.
+
+After downloading all completed shard output folders locally, build a cleaner final SFT file:
+
+  python filter_question_sft_quality.py --input-dirs kaggle_shards/question_alignment_20k_shard00 kaggle_shards/question_alignment_20k_shard01 kaggle_shards/question_alignment_20k_shard02 kaggle_shards/question_alignment_20k_shard03 kaggle_shards/question_alignment_20k_shard04 --output-dir data/question_sft_final_balanced --mode balanced --max-question-chars 180
+
+For a smaller graph-stricter set:
+
+  python filter_question_sft_quality.py --input-dirs kaggle_shards/question_alignment_20k_shard00 kaggle_shards/question_alignment_20k_shard01 kaggle_shards/question_alignment_20k_shard02 kaggle_shards/question_alignment_20k_shard03 kaggle_shards/question_alignment_20k_shard04 --output-dir data/question_sft_final_raw_clean --mode raw_clean --max-question-chars 180

@@ -1,0 +1,36 @@
+{
+  "version": "mvp_claim_first_v1",
+  "entity_types": [
+    "Concept",
+    "Method",
+    "Task",
+    "Dataset",
+    "Metric",
+    "Result"
+  ],
+  "relations": {
+    "DEFINES": {"mcq_enabled": true, "base_weight": 0.90},
+    "IS_A": {"mcq_enabled": true, "base_weight": 0.90},
+    "USED_FOR": {"mcq_enabled": true, "base_weight": 0.95},
+    "USES": {"mcq_enabled": true, "base_weight": 0.90},
+    "PART_OF": {"mcq_enabled": true, "base_weight": 0.85},
+    "EVALUATED_ON": {"mcq_enabled": true, "base_weight": 0.85},
+    "EVALUATED_BY": {"mcq_enabled": true, "base_weight": 0.85},
+    "ACHIEVES": {"mcq_enabled": true, "base_weight": 0.85},
+    "COMPARES_WITH": {"mcq_enabled": true, "base_weight": 0.80},
+    "OUTPERFORMS": {"mcq_enabled": true, "base_weight": 0.90},
+    "RELATED_TO": {"mcq_enabled": false, "base_weight": 0.10},
+    "ASSOCIATED_WITH": {"mcq_enabled": false, "base_weight": 0.10}
+  },
+  "literal_types": [
+    "DATE_TIME",
+    "FREQUENCY",
+    "NUMBER",
+    "SCORE",
+    "UNIT"
+  ],
+  "claim_thresholds": {
+    "accepted": 0.35,
+    "uncertain": 0.25
+  }
+}

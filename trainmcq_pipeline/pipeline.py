@@ -4,9 +4,10 @@ import json
 import os
 import random
 import time
+from pathlib import Path
 
 import pandas as pd
-from datasets import load_dataset
+from datasets import load_dataset, load_from_disk
 
 from .preprocess import normalize_space, preprocess_text, release_coref_model
 from .graph_builder import (
@@ -34,34 +35,84 @@ from .claim_store import (
     claim_store_stats,
     claims_to_dicts,
 )
+from .qa_graph_alignment import group_squad_rows, stable_id
+from .question_training_data import save_question_training_bundle
+from .pipeline_config import config_manifest
+from .runtime import runtime_manifest
+
+
+def write_json_checkpoint_atomic(path, payload):
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = path.with_name(path.name + ".tmp")
+    with tmp_path.open("w", encoding="utf-8") as file:
+        json.dump(payload, file, indent=2, ensure_ascii=False)
+    tmp_path.replace(path)
 
 
 def load_squad_contexts(n_texts=50, min_chars=300, max_chars=1200, seed=42, split="train"):
     dataset = load_dataset("rajpurkar/squad", split=split)
-    indices = list(range(len(dataset)))
-    random.Random(seed).shuffle(indices)
-
+    grouped_contexts = group_squad_rows(dataset, source="squad")
+    eligible = [
+        context
+        for context in grouped_contexts
+        if min_chars <= len(context.get("text", "")) <= max_chars
+    ]
+    random.Random(seed).shuffle(eligible)
     contexts = []
-    seen = set()
+    for text_id, context in enumerate(eligible[:n_texts]):
+        item = dict(context)
+        item["text_id"] = text_id
+        item["qa_count"] = len(item.get("qas", []))
+        contexts.append(item)
 
-    for index in indices:
-        item = dataset[index]
-        context = normalize_space(item["context"])
-        if context in seen:
+    qa_total = sum(len(context.get("qas", [])) for context in contexts)
+    print(f"Loaded {len(contexts)} SQuAD contexts with {qa_total} QA pairs.")
+    return contexts
+
+
+def load_squad_question_sample(
+    n_questions=50,
+    min_chars=300,
+    max_chars=1200,
+    seed=42,
+    split="train",
+    dataset_path="data/squad_hf",
+):
+    """Randomly sample exactly ``n_questions`` rows, then group shared contexts."""
+    dataset_path = Path(dataset_path)
+    dataset = (
+        load_from_disk(str(dataset_path))[split]
+        if dataset_path.exists()
+        else load_dataset("rajpurkar/squad", split=split)
+    )
+    eligible = []
+    for squad_index, row in enumerate(dataset):
+        context = normalize_space(row.get("context", ""))
+        question = normalize_space(row.get("question", ""))
+        answers = row.get("answers", {}) or {}
+        if not (min_chars <= len(context) <= max_chars and question and answers.get("text")):
             continue
-        if min_chars <= len(context) <= max_chars:
-            contexts.append({
-                "text_id": len(contexts),
-                "source": "squad",
-                "squad_index": int(index),
-                "title": item.get("title", ""),
-                "text": context,
-            })
-            seen.add(context)
-        if len(contexts) >= n_texts:
-            break
+        item = dict(row)
+        item["squad_index"] = squad_index
+        eligible.append(item)
 
-    print(f"Loaded {len(contexts)} SQuAD contexts.")
+    if len(eligible) < n_questions:
+        raise ValueError(
+            f"Only {len(eligible)} eligible SQuAD questions; requested {n_questions}."
+        )
+    sampled_rows = random.Random(seed).sample(eligible, n_questions)
+    contexts = group_squad_rows(sampled_rows, source="squad")
+    for text_id, context in enumerate(contexts):
+        context["text_id"] = text_id
+        context["qa_count"] = len(context.get("qas", []))
+        context["split"] = split
+
+    qa_total = sum(context["qa_count"] for context in contexts)
+    print(
+        f"Randomly sampled {qa_total} SQuAD questions across "
+        f"{len(contexts)} contexts (seed={seed})."
+    )
     return contexts
 
 
@@ -70,17 +121,50 @@ def make_manual_context(text, title="manual_context"):
     if not text:
         raise ValueError("Manual context is empty.")
     return [{
+        "context_id": stable_id(text, prefix="context"),
         "text_id": 0,
         "source": "manual",
         "squad_index": -1,
+        "squad_indices": [],
         "title": title or "manual_context",
         "text": text,
+        "qas": [],
+        "qa_count": 0,
     }]
 
 
-def run_pipeline_for_text(text, mcq_limit=5):
-    from .mcq import generate_mcqs
+def run_pipeline(context, context_id=None, mode="inference", title="", qas=None, mcq_limit=5):
+    """Unified context-to-graph/question entry point used by tests and scripts."""
+    if isinstance(context, dict):
+        context_text = context.get("text", context.get("context", ""))
+        context_id = context_id or context.get("context_id")
+        title = title or context.get("title", "")
+        qas = qas if qas is not None else context.get("qas", [])
+    else:
+        context_text = str(context or "")
+    generate_mcq_questions = mode != "graph_export"
+    result = run_pipeline_for_text(
+        context_text,
+        mcq_limit=mcq_limit,
+        generate_mcq_questions=generate_mcq_questions,
+        context_title=title,
+    )
+    result.update({
+        "context_id": context_id or stable_id(context_text, prefix="context"),
+        "title": title or "manual_context",
+        "text": normalize_space(context_text),
+        "qas": qas or [],
+        "qa_count": len(qas or []),
+        "mode": mode,
+        "graph_origin": "raw_extractor_graph",
+        "config_manifest": config_manifest(),
+        "runtime_manifest": runtime_manifest(),
+    })
+    result.setdefault("generated_questions", [mcq.get("question", "") for mcq in result.get("mcqs", []) if mcq.get("question")])
+    return result
 
+
+def run_pipeline_for_text(text, mcq_limit=5, generate_mcq_questions=True, context_title=""):
     start_time = time.time()
     print("Pipeline stage: preprocess start")
     preprocessing = preprocess_text(text)
@@ -99,7 +183,7 @@ def run_pipeline_for_text(text, mcq_limit=5):
     stage_time = time.time()
     print("Pipeline stage: triple extraction start")
     reset_candidate_pipeline_stats()
-    triples = extract_triples(preprocessing["segments"])
+    triples = extract_triples(preprocessing["segments"], context_title=context_title)
     if os.environ.get("TRAINMCQ_RELEASE_REBEL_AFTER_TRIPLES") == "1":
         release_transformer_openie()
     print(f"Pipeline stage: triple extraction done in {time.time() - stage_time:.1f}s; triples={len(triples)}")
@@ -126,21 +210,29 @@ def run_pipeline_for_text(text, mcq_limit=5):
         f"edges={graph.number_of_edges() + len(graph.graph.get('literal_edges', []))}"
     )
 
-    stage_time = time.time()
-    print("Pipeline stage: MCQ generation start")
-    mcqs, skipped, diagnostics = generate_mcqs(
-        graph,
-        limit=mcq_limit,
-        context_text=text,
-        focus_keyphrases=focus_keyphrases,
-        type_quota="auto",
-    )
-    event_mcqs, event_skipped = generate_event_mcqs(events, limit=max(0, mcq_limit - len(mcqs)), graph=graph)
-    if event_mcqs:
-        mcqs.extend(event_mcqs[:max(0, mcq_limit - len(mcqs))])
-    if event_skipped:
-        skipped.extend({"stage": "event_mcq", **item} for item in event_skipped)
-    print(f"Pipeline stage: MCQ generation done in {time.time() - stage_time:.1f}s; mcqs={len(mcqs)}")
+    mcqs = []
+    skipped = []
+    diagnostics = []
+    if generate_mcq_questions and mcq_limit > 0:
+        from .mcq import generate_mcqs
+
+        stage_time = time.time()
+        print("Pipeline stage: MCQ generation start")
+        mcqs, skipped, diagnostics = generate_mcqs(
+            graph,
+            limit=mcq_limit,
+            context_text=text,
+            focus_keyphrases=focus_keyphrases,
+            type_quota="auto",
+        )
+        event_mcqs, event_skipped = generate_event_mcqs(events, limit=max(0, mcq_limit - len(mcqs)), graph=graph)
+        if event_mcqs:
+            mcqs.extend(event_mcqs[:max(0, mcq_limit - len(mcqs))])
+        if event_skipped:
+            skipped.extend({"stage": "event_mcq", **item} for item in event_skipped)
+        print(f"Pipeline stage: MCQ generation done in {time.time() - stage_time:.1f}s; mcqs={len(mcqs)}")
+    else:
+        print("Pipeline stage: MCQ generation skipped; graph/alignment export mode.")
 
     return {
         "segments": len(preprocessing["segments"]),
@@ -165,31 +257,142 @@ def run_pipeline_for_text(text, mcq_limit=5):
         "mcqs": mcqs,
         "skipped": skipped,
         "diagnostics": diagnostics,
+        "config_manifest": config_manifest(),
+        "runtime_manifest": runtime_manifest(),
+        "graph_origin": "raw_extractor_graph",
     }
 
 
-def run_squad_experiment(contexts, mcq_limit_per_text=5, max_texts=50, checkpoint_every=5):
-    results = []
-    selected_contexts = contexts[:max_texts]
-    start_time = time.time()
+def run_squad_experiment(
+    contexts,
+    mcq_limit_per_text=5,
+    max_texts=50,
+    checkpoint_every=5,
+    generate_mcq_questions=True,
+    checkpoint_path="squad50_baseline_checkpoint.json",
+    initial_results=None,
+    stop_after_seconds=None,
+    continue_on_error=False,
+):
+    def context_key(item):
+        context_id = str(item.get("context_id", "") or "")
+        if context_id:
+            return "context_id", context_id
+        text_id = item.get("text_id", None)
+        if text_id not in (None, ""):
+            return "text_id", str(text_id)
+        return "text", stable_id(item.get("text", ""), prefix="context")
 
-    for position, item in enumerate(selected_contexts, start=1):
-        print(f"[{position}/{len(selected_contexts)}] Running text_id={item['text_id']} | title={item['title']}")
-        result = run_pipeline_for_text(item["text"], mcq_limit=mcq_limit_per_text)
-        result.update({
+    def result_key(item):
+        context_id = str(item.get("context_id", "") or "")
+        if context_id:
+            return "context_id", context_id
+        text_id = item.get("text_id", None)
+        if text_id not in (None, ""):
+            return "text_id", str(text_id)
+        return "text", stable_id(item.get("text", ""), prefix="context")
+
+    def make_error_result(item, error):
+        error_type = type(error).__name__
+        error_message = str(error)
+        return {
+            "segments": 0,
+            "nodes_count": 0,
+            "edges_count": 0,
+            "focus_keyphrases": [],
+            "nodes": [],
+            "candidate_nodes": [],
+            "isolated_nodes": [],
+            "triples": [],
+            "candidate_triples": [],
+            "claims": [],
+            "events": [],
+            "event_extraction_stats": {},
+            "event_layer_stats": {},
+            "event_graph_quality": {},
+            "triple_extraction_stats": {},
+            "candidate_pipeline_stats": {},
+            "graph": {"nodes": [], "edges": [], "literal_edges": []},
+            "graph_quality": {},
+            "mcqs": [],
+            "skipped": [{"stage": "pipeline", "reason": "context_pipeline_failed", "error_type": error_type}],
+            "diagnostics": [],
+            "config_manifest": config_manifest(),
+            "runtime_manifest": runtime_manifest(),
+            "graph_origin": "pipeline_error",
+            "pipeline_error": {
+                "type": error_type,
+                "message": error_message,
+            },
+            "context_id": item.get("context_id", stable_id(item.get("text", ""), prefix="context")),
             "text_id": item["text_id"],
             "source": item["source"],
             "squad_index": item["squad_index"],
+            "squad_indices": item.get("squad_indices", [item.get("squad_index", -1)]),
             "title": item["title"],
             "text": item["text"],
-        })
+            "qas": item.get("qas", []),
+            "qa_count": len(item.get("qas", [])),
+            "split": item.get("split", ""),
+        }
+
+    results = list(initial_results or [])
+    selected_contexts = contexts[:max_texts]
+    completed_keys = {result_key(result) for result in results}
+    pending_contexts = [
+        item
+        for item in selected_contexts
+        if context_key(item) not in completed_keys
+    ]
+    start_time = time.time()
+    if results:
+        print(
+            f"Resuming from {len(results)} checkpoint results; "
+            f"pending contexts: {len(pending_contexts)}/{len(selected_contexts)}."
+        )
+
+    for pending_position, item in enumerate(pending_contexts, start=1):
+        if stop_after_seconds is not None and time.time() - start_time >= float(stop_after_seconds):
+            print(
+                "Reached stop_after_seconds before next context; "
+                f"saving checkpoint with {len(results)}/{len(selected_contexts)} results."
+            )
+            write_json_checkpoint_atomic(checkpoint_path, results)
+            break
+        position = len(selected_contexts) - len(pending_contexts) + pending_position
+        print(f"[{position}/{len(selected_contexts)}] Running text_id={item['text_id']} | title={item['title']}")
+        try:
+            result = run_pipeline_for_text(
+                item["text"],
+                mcq_limit=mcq_limit_per_text,
+                generate_mcq_questions=generate_mcq_questions,
+                context_title=item.get("title", ""),
+            )
+            result.update({
+                "context_id": item.get("context_id", stable_id(item.get("text", ""), prefix="context")),
+                "text_id": item["text_id"],
+                "source": item["source"],
+                "squad_index": item["squad_index"],
+                "squad_indices": item.get("squad_indices", [item.get("squad_index", -1)]),
+                "title": item["title"],
+                "text": item["text"],
+                "qas": item.get("qas", []),
+                "qa_count": len(item.get("qas", [])),
+                "split": item.get("split", ""),
+            })
+        except Exception as error:
+            if not continue_on_error:
+                raise
+            print(
+                "Context pipeline failed; saving error placeholder and continuing: "
+                f"{type(error).__name__}: {error}"
+            )
+            result = make_error_result(item, error)
         results.append(result)
         print(f"MCQs: {len(result['mcqs'])} | Nodes: {result['nodes_count']} | Edges: {result['edges_count']}")
 
-        if checkpoint_every and position % checkpoint_every == 0:
-            checkpoint_path = "squad50_baseline_checkpoint.json"
-            with open(checkpoint_path, "w", encoding="utf-8") as file:
-                json.dump(results, file, indent=2, ensure_ascii=False)
+        if checkpoint_every and pending_position % checkpoint_every == 0:
+            write_json_checkpoint_atomic(checkpoint_path, results)
             print(f"    Saved checkpoint: {checkpoint_path}")
 
     elapsed = time.time() - start_time
@@ -201,6 +404,18 @@ def save_squad_baseline_outputs(
     results,
     baseline_json_path="squad50_baseline_mcq.json",
     baseline_csv_path="squad50_baseline_for_review.csv",
+    export_question_training=True,
+    question_sft_jsonl_path="question_sft_training.jsonl",
+    question_auxiliary_jsonl_path=None,
+    qa_alignment_jsonl_path="qa_alignment.jsonl",
+    question_plan_jsonl_path="question_plans.jsonl",
+    qa_oracle_graph_jsonl_path="qa_oracle_graphs.jsonl",
+    question_training_metrics_path="question_training_metrics.json",
+    question_training_skipped_jsonl_path="question_training_skipped.jsonl",
+    question_alignment_review_csv_path="question_alignment_review.csv",
+    question_alignment_review_sample_size=25,
+    question_alignment_review_seed=42,
+    sft_export_policy="strict",
 ):
     with open(baseline_json_path, "w", encoding="utf-8") as file:
         json.dump(results, file, indent=2, ensure_ascii=False)
@@ -211,11 +426,70 @@ def save_squad_baseline_outputs(
     print("Saved:", baseline_json_path)
     print("Saved:", baseline_csv_path)
     print("Rows for review:", len(review_df))
-    return {
+    output = {
         "baseline_json_path": str(baseline_json_path),
         "baseline_csv_path": str(baseline_csv_path),
         "review_rows": int(len(review_df)),
     }
+    if export_question_training:
+        output.update(save_question_training_outputs(
+            results,
+            sft_jsonl_path=question_sft_jsonl_path,
+            auxiliary_jsonl_path=question_auxiliary_jsonl_path,
+            alignment_jsonl_path=qa_alignment_jsonl_path,
+            plan_jsonl_path=question_plan_jsonl_path,
+            oracle_graph_jsonl_path=qa_oracle_graph_jsonl_path,
+            metrics_json_path=question_training_metrics_path,
+            skipped_jsonl_path=question_training_skipped_jsonl_path,
+            review_csv_path=question_alignment_review_csv_path,
+            review_sample_size=question_alignment_review_sample_size,
+            review_seed=question_alignment_review_seed,
+            sft_export_policy=sft_export_policy,
+        ))
+    return output
+
+
+def save_question_training_outputs(
+    results,
+    sft_jsonl_path="question_sft_training.jsonl",
+    auxiliary_jsonl_path=None,
+    alignment_jsonl_path="qa_alignment.jsonl",
+    plan_jsonl_path="question_plans.jsonl",
+    oracle_graph_jsonl_path="qa_oracle_graphs.jsonl",
+    metrics_json_path="question_training_metrics.json",
+    skipped_jsonl_path="question_training_skipped.jsonl",
+    review_csv_path="question_alignment_review.csv",
+    review_sample_size=25,
+    review_seed=42,
+    sft_export_policy="strict",
+):
+    output = save_question_training_bundle(
+        results,
+        sft_jsonl_path=sft_jsonl_path,
+        auxiliary_jsonl_path=auxiliary_jsonl_path,
+        alignment_jsonl_path=alignment_jsonl_path,
+        plan_jsonl_path=plan_jsonl_path,
+        oracle_graph_jsonl_path=oracle_graph_jsonl_path,
+        metrics_json_path=metrics_json_path,
+        skipped_jsonl_path=skipped_jsonl_path,
+        review_csv_path=review_csv_path,
+        review_sample_size=review_sample_size,
+        review_seed=review_seed,
+        sft_export_policy=sft_export_policy,
+    )
+    print("Saved:", output["sft_jsonl_path"])
+    if output.get("auxiliary_jsonl_path"):
+        print("Saved:", output["auxiliary_jsonl_path"])
+    print("Saved:", output["alignment_jsonl_path"])
+    print("Saved:", output["plan_jsonl_path"])
+    print("Saved:", output["oracle_graph_jsonl_path"])
+    print("Saved:", output["skipped_jsonl_path"])
+    print("Saved:", output["review_csv_path"])
+    print("Saved:", output["metrics_json_path"])
+    print("Question SFT rows:", output["sft_record_count"])
+    print("Question SFT skipped:", output["skipped_training_examples"])
+    print("Question alignment review rows:", output["alignment_review_rows"])
+    return output
 
 
 def flatten_node_results(results):
@@ -254,11 +528,16 @@ def flatten_triple_results(results):
                 "title": result.get("title", ""),
                 "subject": triple.get("subject", ""),
                 "predicate": triple.get("predicate", ""),
+                "canonical_relation": triple.get("canonical_relation", ""),
+                "relation_family": triple.get("relation_family", ""),
+                "open_relation": triple.get("open_relation", ""),
                 "object": triple.get("object", ""),
                 "object_type": triple.get("object_type", ""),
                 "literal": triple.get("literal", ""),
                 "literal_value_type": triple.get("literal_value_type", ""),
                 "source": triple.get("source", ""),
+                "source_family": triple.get("source_family", triple.get("score_features", {}).get("source_family", "")),
+                "pattern_id": triple.get("pattern_id", triple.get("score_features", {}).get("pattern_id", "")),
                 "confidence": triple.get("confidence", ""),
                 "score": triple.get("score", ""),
                 "claim_id": triple.get("claim_id", ""),
@@ -489,6 +768,9 @@ def flatten_mcq_results(results, config_name="baseline_full_pipeline"):
                 "effective_answer_type": mcq.get("effective_answer_type", ""),
                 "domain": mcq.get("domain", ""),
                 "evidence": mcq.get("evidence", ""),
+                "subject": mcq.get("subject", ""),
+                "predicate": mcq.get("predicate", ""),
+                "object": mcq.get("object", ""),
                 "edge_score": mcq.get("edge_score", ""),
                 "claim_id": mcq.get("claim_id", ""),
                 "claim_status": mcq.get("claim_status", ""),
@@ -509,6 +791,9 @@ def flatten_mcq_results(results, config_name="baseline_full_pipeline"):
                 "distractor_answer_similarity": " | ".join(str(item.get("answer_similarity", "")) for item in mcq.get("distractor_metadata", [])),
                 "distractor_question_fit": " | ".join(str(item.get("question_fit_similarity", "")) for item in mcq.get("distractor_metadata", [])),
                 "distractor_cross_encoder_score": " | ".join(str(item.get("cross_encoder_score", "")) for item in mcq.get("distractor_metadata", [])),
+                "distractor_hardness": " | ".join(str(item.get("distractor_hardness", "")) for item in mcq.get("distractor_metadata", [])),
+                "distractor_hard": " | ".join(str(item.get("hard_distractor", "")) for item in mcq.get("distractor_metadata", [])),
+                "distractor_hard_reasons": " | ".join(str(item.get("hard_rejection_reason", "")) for item in mcq.get("distractor_metadata", [])),
                 "distractor_role_types": " | ".join(str(item.get("role", "")) for item in mcq.get("distractor_metadata", [])),
                 "distractor_role_type_scores": " | ".join(str(item.get("role_type_score", "")) for item in mcq.get("distractor_metadata", [])),
                 "distractor_length_balance": " | ".join(str(item.get("length_balance", "")) for item in mcq.get("distractor_metadata", [])),
@@ -516,12 +801,12 @@ def flatten_mcq_results(results, config_name="baseline_full_pipeline"):
                 "distractor_plausibility": " | ".join(str(item.get("plausibility", "")) for item in mcq.get("distractor_metadata", [])),
                 "distractor_final_scores": " | ".join(str(item.get("final_score", item.get("score", ""))) for item in mcq.get("distractor_metadata", [])),
                 "text": result["text"],
-                "question_validity": "",
-                "answer_correctness": "",
-                "distractor_type_consistency": "",
+                "question_validity": mcq.get("question_validity", ""),
+                "answer_correctness": mcq.get("answer_correctness", ""),
+                "distractor_type_consistency": mcq.get("distractor_type_consistency", ""),
                 "distractor_plausibility": "",
-                "overall_quality": "",
-                "review_note": "",
+                "overall_quality": mcq.get("overall_quality", ""),
+                "review_note": mcq.get("review_note", ""),
             })
 
     return pd.DataFrame(rows)

@@ -2,6 +2,9 @@
 
 
 import time
+import re
+
+from .surface_rules import iter_surface_emissions, update_surface_context
 
 
 @dataclass
@@ -49,6 +52,927 @@ class LinkCandidate:
     reasons: list[str] = field(default_factory=list)
     scores: dict = field(default_factory=dict)
     final_score: float = 0.0
+
+
+SINGLE_PASS_ARGUMENT_DEPS = {
+    "nsubj", "nsubjpass", "csubj", "dobj", "obj", "attr", "oprd",
+    "dative", "acomp", "pobj", "obl", "npadvmod", "appos", "nmod",
+    "prep", "agent", "xcomp", "ccomp", "relcl", "conj",
+}
+SINGLE_PASS_DIRECT_OBJECT_DEPS = {"dobj", "obj", "attr", "oprd", "dative", "acomp"}
+SINGLE_PASS_PRONOUNS = {"it", "they", "this", "that", "these", "those", "which", "who"}
+SPATIAL_PLACEMENT_PREPOSITIONS = {
+    "above", "atop", "below", "beneath", "beside", "inside", "outside",
+    "under", "underneath", "within",
+}
+PASSIVE_AGENT_RELATIONS = {
+    "create": "created_by",
+    "defend": "defended_by",
+    "design": "designed_by",
+    "disband": "disbanded_by",
+    "maintain": "maintained_by",
+    "write": "written_by",
+}
+NOMINAL_EVENT_AGENT_RELATIONS = {
+    "disbandment": ("disbandment_by", "disbanded_by"),
+    "founding": ("founding_by", "founded_by"),
+}
+PRECISE_ENDPOINT_SPAN_SOURCES = {
+    "spacy_event_agent",
+    "spacy_parenthetical_alias",
+    "spacy_passive_agent",
+    "spacy_spatial_placement",
+    "spacy_surface_apparatus_list",
+    "spacy_surface_fire_cause",
+    "spacy_surface_merger_components",
+    "spacy_surface_policy_goal",
+    "spacy_surface_named_reference",
+}
+
+
+def _single_pass_key(text):
+    return " ".join(re.findall(r"[^\W_]+", str(text or "").casefold(), flags=re.UNICODE))
+
+
+def _dependency_span(doc, token):
+    """Return the longest grounded entity/chunk containing ``token``."""
+    spans = [
+        span
+        for span in list(doc.ents) + list(doc.noun_chunks)
+        if span.start <= token.i < span.end
+    ]
+    return max(spans, key=lambda span: span.end - span.start) if spans else doc[token.i:token.i + 1]
+
+
+def _dependency_frame_features(subject_span, object_span, verb, confidence, method, **extra):
+    subject_tokens = [token for token in subject_span if not token.is_punct and not token.is_space]
+    object_tokens = [token for token in object_span if not token.is_punct and not token.is_space]
+    subject_nominal = any(token.pos_ in {"NOUN", "PROPN", "NUM"} for token in subject_tokens)
+    object_nominal = any(token.pos_ in {"NOUN", "PROPN", "NUM", "ADJ"} for token in object_tokens)
+    return {
+        "single_pass_dependency": True,
+        "preserve_subject_span": True,
+        "preserve_object_span": True,
+        "predicate_surface": verb.text,
+        "predicate_grounded": True,
+        "subject_span": [subject_span.start_char, subject_span.end_char],
+        "object_span": [object_span.start_char, object_span.end_char],
+        "span_grounding": 1.0,
+        "subject_quality": 0.90 if subject_nominal else 0.65,
+        "object_quality": 0.90 if object_nominal else 0.65,
+        "subject_has_nominal": subject_nominal,
+        "object_has_nominal": object_nominal,
+        "subject_clause_like": False,
+        "object_clause_like": False,
+        "subject_canonical": _single_pass_key(subject_span.text),
+        "object_canonical": _single_pass_key(object_span.text),
+        "argument_completeness": 0.94,
+        "argument_specificity": 0.86,
+        "relation_grounding": {
+            "method": method,
+            "verb_index": int(verb.i),
+            "confidence": confidence,
+        },
+        "relation_grounding_score": confidence,
+        "negated": any(child.dep_ == "neg" for child in verb.children),
+        "modal": any(child.tag_ == "MD" for child in verb.children),
+        **extra,
+    }
+
+
+def _span_pair_features(subject_span, object_span, confidence, method, predicate_surface="", **extra):
+    subject_tokens = [token for token in subject_span if not token.is_punct and not token.is_space]
+    object_tokens = [token for token in object_span if not token.is_punct and not token.is_space]
+    subject_nominal = any(token.pos_ in {"NOUN", "PROPN", "NUM"} for token in subject_tokens)
+    object_nominal = any(token.pos_ in {"NOUN", "PROPN", "NUM", "ADJ"} for token in object_tokens)
+    return {
+        "preserve_subject_span": True,
+        "preserve_object_span": True,
+        "predicate_surface": predicate_surface,
+        "predicate_grounded": False,
+        "subject_span": [subject_span.start_char, subject_span.end_char],
+        "object_span": [object_span.start_char, object_span.end_char],
+        "span_grounding": 1.0,
+        "subject_quality": 0.90 if subject_nominal else 0.65,
+        "object_quality": 0.90 if object_nominal else 0.65,
+        "subject_has_nominal": subject_nominal,
+        "object_has_nominal": object_nominal,
+        "subject_clause_like": False,
+        "object_clause_like": False,
+        "subject_canonical": _single_pass_key(subject_span.text),
+        "object_canonical": _single_pass_key(object_span.text),
+        "argument_completeness": 0.92,
+        "argument_specificity": 0.82,
+        "relation_grounding": {
+            "method": method,
+            "verb_index": -1,
+            "confidence": confidence,
+        },
+        "relation_grounding_score": confidence,
+        "negated": False,
+        "modal": False,
+        **extra,
+    }
+
+
+def _compact_nominal_span(doc, token, max_tokens=12):
+    spans = [
+        span
+        for span in list(doc.ents) + list(doc.noun_chunks)
+        if span.start <= token.i < span.end
+    ]
+    if spans:
+        return max(spans, key=lambda span: span.end - span.start)
+
+    start = token.i
+    end = token.i + 1
+    allowed_left = {"det", "amod", "compound", "nummod", "quantmod", "advmod", "poss"}
+    allowed_right = {"amod", "compound", "npadvmod", "quantmod"}
+    for child in token.children:
+        if child.dep_ in allowed_left and child.i < token.i:
+            start = min(start, child.left_edge.i)
+        elif child.dep_ in allowed_right and child.i > token.i:
+            end = max(end, child.right_edge.i + 1)
+    if end - start > max_tokens:
+        return doc[token.i:token.i + 1]
+    return doc[start:end]
+
+
+def _prep_object_span(prep, child, max_tokens=14):
+    doc = prep.doc
+    related = [child] + list(getattr(child, "conjuncts", []))
+    if len(related) > 1:
+        start = min(item.left_edge.i for item in related)
+        end = max(item.right_edge.i for item in related) + 1
+        if end - start <= max_tokens:
+            return doc[start:end]
+    return _compact_nominal_span(doc, child, max_tokens=max_tokens)
+
+
+def _prep_object_tokens(prep):
+    output = []
+    for child in prep.children:
+        if child.dep_ not in {"pobj", "pcomp", "dobj", "obj"}:
+            continue
+        output.extend([child] + list(getattr(child, "conjuncts", [])))
+        output.extend(
+            grandchild
+            for grandchild in child.children
+            if grandchild.dep_ == "appos"
+        )
+    deduped = []
+    seen = set()
+    for token in output:
+        if token.i in seen:
+            continue
+        seen.add(token.i)
+        deduped.append(token)
+    return deduped
+
+
+def _span_has_stable_content(span):
+    lexical = [token for token in span if not token.is_punct and not token.is_space]
+    if not lexical:
+        return False
+    if any(token.ent_type_ in {"DATE", "TIME", "MONEY", "CARDINAL", "QUANTITY", "PERCENT"} for token in lexical):
+        return True
+    if any(token.pos_ in {"VERB", "AUX", "PRON"} and token.dep_ not in {"amod", "compound", "acl"} for token in lexical):
+        return False
+    return any(token.pos_ in {"NOUN", "PROPN", "NUM", "ADJ"} for token in lexical)
+
+
+def _span_looks_like_parser_artifact(span):
+    lexical = [token for token in span if not token.is_punct and not token.is_space]
+    if len(lexical) < 2:
+        return False
+    first = lexical[0]
+    rest = lexical[1:]
+    if first.pos_ == "DET" and first.lemma_.casefold() in {"each", "every"}:
+        return not any(token.pos_ == "NOUN" or token.ent_type_ for token in rest)
+    return False
+
+
+def _endpoint_text_from_span(span):
+    from . import graph_builder as gb
+
+    text = gb.normalize_space(span.text).strip(" .,:;!?\"'")
+    text = gb.re.sub(r"(?:[.,;:]?\s*)?\[[^\]]+\]", "", text)
+    text = gb.re.sub(r"(?:[.,;:]?\s*)?\[\s*[^]]*$", "", text)
+    text = gb.re.sub(r"(?:[.,;:]?\s*)?\(\s*[^)]*$", "", text)
+    return gb.normalize_space(text).strip(" .,:;!?\"'")
+
+
+def _answer_type_hint_for_span(span):
+    labels = {token.ent_type_ for token in span if token.ent_type_}
+    if labels & {"DATE", "TIME"}:
+        return "DATE_TIME"
+    if labels & {"MONEY", "CARDINAL", "QUANTITY"}:
+        return "NUMBER"
+    if labels & {"PERCENT"}:
+        return "PERCENT"
+    if labels & {"GPE", "LOC", "FAC"}:
+        return "LOCATION"
+    return ""
+
+
+def _span_bridge_crosses_coordinated_item(left_span, right_span):
+    if left_span.doc is not right_span.doc:
+        return False
+    start = min(left_span.end_char, right_span.end_char)
+    end = max(left_span.start_char, right_span.start_char)
+    if start >= end:
+        return False
+    bridge = left_span.doc.text[start:end]
+    return bool(re.search(r",\s+(?:and|or)\b", bridge, flags=re.IGNORECASE))
+
+
+def generate_structural_modifier_frames(doc):
+    """Recover grounded relation frames from modifiers around parsed predicates."""
+    output = []
+
+    def nominal_subject_spans_for_modifier(token):
+        spans = []
+
+        def add_span(span):
+            if span is not None and _span_has_stable_content(span):
+                key = (span.start, span.end)
+                if key not in {(item.start, item.end) for item in spans}:
+                    spans.append(span)
+
+        heads = []
+        if token.dep_ in {"acl", "relcl", "amod"} and token.head.pos_ in {"NOUN", "PROPN", "NUM"}:
+            heads.append(token.head)
+        if token.dep_ == "conj" and token.head.dep_ in {"acl", "relcl", "amod"} and token.head.head.pos_ in {"NOUN", "PROPN", "NUM"}:
+            heads.append(token.head.head)
+
+        for head in heads:
+            add_span(_compact_nominal_span(doc, head))
+            governing = head.head
+            if governing is not None and governing.lemma_.casefold() == "be":
+                for child in governing.children:
+                    if child.dep_ in {"nsubj", "nsubjpass", "csubj", "csubjpass"}:
+                        add_span(_compact_nominal_span(doc, child))
+        return spans
+
+    for chunk in doc.noun_chunks:
+        chunk_ents = [
+            ent
+            for ent in doc.ents
+            if chunk.start <= ent.start and ent.end <= chunk.end
+        ]
+        if not chunk_ents:
+            continue
+        entity = max(chunk_ents, key=lambda ent: (ent.end, ent.end - ent.start))
+        if entity.start <= chunk.start or entity.text.strip() == chunk.text.strip():
+            continue
+        descriptor_span = doc[chunk.start:entity.start]
+        descriptor_text = _endpoint_text_from_span(descriptor_span)
+        entity_text = _endpoint_text_from_span(entity)
+        if not descriptor_text or not entity_text:
+            continue
+        if not _span_has_stable_content(descriptor_span):
+            continue
+        output.append({
+            "subject": descriptor_text,
+            "predicate": "apposition",
+            "object": entity_text,
+            "evidence": doc.text,
+            "confidence": 0.88,
+            "source": "spacy_nominal_apposition",
+            "features": _span_pair_features(
+                descriptor_span,
+                entity,
+                0.88,
+                "spacy_nominal_apposition",
+                predicate_surface="apposition",
+                nominal_apposition=True,
+                answer_type_hint=_answer_type_hint_for_span(entity),
+            ),
+        })
+
+    for verb in doc:
+        participial_like = (
+            (
+                verb.text.casefold().endswith("ed")
+                or any(child.dep_ == "agent" for child in verb.children)
+                or (verb.dep_ == "conj" and verb.head.pos_ in {"VERB", "AUX"})
+            )
+            and verb.dep_ in {"acl", "relcl", "amod", "conj"}
+            and any(child.dep_ in {"prep", "agent"} for child in verb.children)
+        )
+        if verb.pos_ not in {"VERB", "AUX"} and not participial_like:
+            continue
+        direct_objects = [
+            child
+            for child in verb.children
+            if child.dep_ in SINGLE_PASS_DIRECT_OBJECT_DEPS
+        ]
+        direct_objects = [
+            item
+            for child in direct_objects
+            for item in [child] + list(getattr(child, "conjuncts", []))
+        ]
+        object_anchor_spans = [
+            _compact_nominal_span(doc, child)
+            for child in direct_objects
+        ]
+        object_anchor_spans = [
+            span
+            for span in object_anchor_spans
+            if _span_has_stable_content(span)
+        ]
+        subject_spans = [
+            _dependency_span(doc, child)
+            for child in verb.children
+            if child.dep_ in {"nsubj", "nsubjpass", "csubj", "csubjpass"}
+        ]
+        subject_spans = [
+            span
+            for span in subject_spans
+            if _span_has_stable_content(span) and _single_pass_key(span.text) not in SINGLE_PASS_PRONOUNS
+        ]
+        subject_spans.extend(nominal_subject_spans_for_modifier(verb))
+
+        for prep in [child for child in verb.children if child.dep_ in {"prep", "agent"}]:
+            for prep_object in _prep_object_tokens(prep):
+                object_span = _prep_object_span(prep, prep_object)
+                object_text = _endpoint_text_from_span(object_span)
+                if (
+                    not object_text
+                    or not _span_has_stable_content(object_span)
+                    or _span_looks_like_parser_artifact(object_span)
+                ):
+                    continue
+                answer_type_hint = _answer_type_hint_for_span(object_span)
+                anchors = object_anchor_spans if answer_type_hint in {"DATE_TIME", "NUMBER", "PERCENT"} and object_anchor_spans else subject_spans
+                for anchor_span in anchors[:2]:
+                    anchor_text = _endpoint_text_from_span(anchor_span)
+                    if not anchor_text or _single_pass_key(anchor_text) == _single_pass_key(object_text):
+                        continue
+                    predicate = f"{verb.lemma_.casefold()} {prep.lemma_.casefold()}".strip()
+                    output.append({
+                        "subject": anchor_text,
+                        "predicate": predicate,
+                        "object": object_text,
+                        "evidence": doc.text,
+                        "confidence": 0.86,
+                        "source": "spacy_structural_modifier",
+                        "features": _dependency_frame_features(
+                            anchor_span,
+                            object_span,
+                            verb,
+                            0.86,
+                            "spacy_structural_modifier",
+                            predicate_surface=f"{verb.text} {prep.text}",
+                            predicate_lemma=predicate,
+                            answer_type_hint=answer_type_hint,
+                            structural_modifier=True,
+                        ),
+                    })
+
+    for token in doc:
+        if token.pos_ not in {"NOUN", "PROPN", "NUM"}:
+            continue
+        subject_span = _compact_nominal_span(doc, token)
+        subject_text = _endpoint_text_from_span(subject_span)
+        if not subject_text or not _span_has_stable_content(subject_span):
+            continue
+        for prep in [child for child in token.children if child.dep_ == "prep"]:
+            for prep_object in _prep_object_tokens(prep):
+                object_span = _prep_object_span(prep, prep_object)
+                object_text = _endpoint_text_from_span(object_span)
+                if (
+                    not object_text
+                    or not _span_has_stable_content(object_span)
+                    or _span_looks_like_parser_artifact(object_span)
+                ):
+                    continue
+                answer_type_hint = _answer_type_hint_for_span(object_span)
+                object_has_named_signal = any(token.ent_type_ for token in object_span)
+                if prep.lemma_.casefold() == "of" and not (answer_type_hint or object_has_named_signal):
+                    continue
+                if _span_bridge_crosses_coordinated_item(subject_span, object_span):
+                    continue
+                if _single_pass_key(subject_text) == _single_pass_key(object_text):
+                    continue
+                predicate = prep.lemma_.casefold()
+                output.append({
+                    "subject": subject_text,
+                    "predicate": predicate,
+                    "object": object_text,
+                    "evidence": doc.text,
+                    "confidence": 0.83,
+                    "source": "spacy_nominal_preposition",
+                    "features": _span_pair_features(
+                        subject_span,
+                        object_span,
+                        0.83,
+                        "spacy_nominal_preposition",
+                        predicate_surface=prep.text,
+                        predicate_lemma=predicate,
+                        answer_type_hint=answer_type_hint,
+                        nominal_preposition=True,
+                    ),
+                })
+
+    for token in doc:
+        if token.pos_ not in {"ADJ", "VERB"}:
+            continue
+        if token.dep_ not in {"amod", "acl", "relcl", "acomp"}:
+            continue
+        if token.head.pos_ not in {"NOUN", "PROPN", "NUM"}:
+            continue
+        subject_span = _compact_nominal_span(doc, token.head)
+        if not _span_has_stable_content(subject_span):
+            continue
+        object_tokens = [
+            child
+            for child in token.children
+            if child.dep_ in {"dobj", "obj", "attr", "oprd", "acomp", "npadvmod", "pobj", "obl"}
+        ]
+        for child in [prep for prep in token.children if prep.dep_ == "prep"]:
+            object_tokens.extend(
+                grandchild
+                for grandchild in child.children
+                if grandchild.dep_ in {"pobj", "pcomp"}
+            )
+        for object_token in object_tokens:
+            object_span = _compact_nominal_span(doc, object_token)
+            object_text = _endpoint_text_from_span(object_span)
+            subject_text = _endpoint_text_from_span(subject_span)
+            if not object_text or not subject_text:
+                continue
+            if not _span_has_stable_content(object_span) or _span_looks_like_parser_artifact(object_span):
+                continue
+            if _single_pass_key(subject_text) == _single_pass_key(object_text):
+                continue
+            output.append({
+                "subject": subject_text,
+                "predicate": token.lemma_.casefold(),
+                "object": object_text,
+                "evidence": doc.text,
+                "confidence": 0.84,
+                "source": "spacy_attributive_modifier",
+                "features": _dependency_frame_features(
+                    subject_span,
+                    object_span,
+                    token,
+                    0.84,
+                    "spacy_attributive_modifier",
+                    predicate_surface=token.text,
+                    predicate_lemma=token.lemma_.casefold(),
+                    answer_type_hint=_answer_type_hint_for_span(object_span),
+                    attributive_modifier=True,
+                ),
+            })
+
+    deduped = []
+    seen = set()
+    for frame in output:
+        key = (
+            _single_pass_key(frame.get("subject", "")),
+            _single_pass_key(frame.get("predicate", "")),
+            _single_pass_key(frame.get("object", "")),
+            _single_pass_key(frame.get("evidence", "")),
+        )
+        if key in seen:
+            continue
+        seen.add(key)
+        deduped.append(frame)
+    return deduped
+
+
+def _placement_subject_token(verb):
+    """Find the passive subject of a placement xcomp without trusting a broken coref span."""
+    current = verb
+    for _ in range(5):
+        subjects = [
+            child for child in current.children
+            if child.dep_ in {"nsubj", "nsubjpass", "csubj"}
+        ]
+        if subjects:
+            return min(subjects, key=lambda token: token.i)
+
+        # A malformed coreference replacement can turn the prior relative clause
+        # into an ``advcl``. Its left-most explicit subject is still the stable
+        # placement subject (for example, ``The television``).
+        inherited = [
+            child
+            for clause in current.children
+            if clause.dep_ in {"advcl", "relcl"}
+            for child in clause.children
+            if child.dep_ in {"nsubj", "nsubjpass", "csubj"}
+        ]
+        if inherited:
+            return min(inherited, key=lambda token: token.i)
+        if current.head.i == current.i:
+            break
+        current = current.head
+    return None
+
+
+def _passive_subject_token(verb):
+    """Prefer the passive subject closest to its governing verb.
+
+    Long coordinated sentences can leave an earlier appositive attached as a
+    second ``nsubjpass``.  The nearest left-side subject is the one belonging
+    to the passive clause (for example, ``the Umayyad regime`` rather than
+    ``Uthman ibn Affan``).
+    """
+    subjects = [
+        child
+        for child in verb.children
+        if child.dep_ in {"nsubjpass", "csubjpass"}
+    ]
+    left_subjects = [child for child in subjects if child.i < verb.i]
+    if left_subjects:
+        return max(left_subjects, key=lambda child: child.i)
+    return min(subjects, key=lambda child: child.i) if subjects else None
+
+
+def generate_targeted_dependency_frames(doc):
+    """Recover compact, high-confidence frames missed by generic argument traversal."""
+    output = []
+
+    for verb in doc:
+        lemma = verb.lemma_.casefold()
+
+        if lemma == "place":
+            prep = next(
+                (
+                    child for child in verb.children
+                    if child.dep_ == "prep" and child.lemma_.casefold() in SPATIAL_PLACEMENT_PREPOSITIONS
+                ),
+                None,
+            )
+            subject_token = _placement_subject_token(verb)
+            if prep is not None and subject_token is not None:
+                subject_span = _dependency_span(doc, subject_token)
+                subject_text = subject_span.text.strip(" .,:;!?\"'")
+                if subject_text and _single_pass_key(subject_text) not in SINGLE_PASS_PRONOUNS:
+                    object_span = doc[prep.i:prep.i + 1]
+                    output.append({
+                        "subject": subject_text,
+                        "predicate": "placed_at",
+                        "object": prep.text,
+                        "evidence": doc.text,
+                        "confidence": 0.92,
+                        "source": "spacy_spatial_placement",
+                        "features": _dependency_frame_features(
+                            subject_span,
+                            object_span,
+                            verb,
+                            0.92,
+                            "spacy_spatial_placement",
+                            answer_type_hint="DIRECTION",
+                            spatial_relation=True,
+                            object_quality=0.94,
+                            object_has_nominal=False,
+                        ),
+                    })
+
+        relation = (
+            "founded_by"
+            if verb.text.casefold() == "founded"
+            else PASSIVE_AGENT_RELATIONS.get(lemma)
+        )
+        if relation:
+            subject_token = _passive_subject_token(verb)
+            agent_prep = next(
+                (
+                    child for child in verb.children
+                    if child.dep_ in {"agent", "prep"} and child.lemma_.casefold() == "by"
+                ),
+                None,
+            )
+            agent_token = next(
+                (child for child in (agent_prep.children if agent_prep is not None else []) if child.dep_ == "pobj"),
+                None,
+            )
+            if subject_token is not None and agent_token is not None:
+                subject_span = _dependency_span(doc, subject_token)
+                object_span = _dependency_span(doc, agent_token)
+                subject_text = subject_span.text.strip(" .,:;!?\"'")
+                object_text = object_span.text.strip(" .,:;!?\"'")
+                if subject_text and object_text:
+                    output.append({
+                        "subject": subject_text,
+                        "predicate": relation,
+                        "object": object_text,
+                        "evidence": doc.text,
+                        "confidence": 0.93,
+                        "source": "spacy_passive_agent",
+                        "features": _dependency_frame_features(
+                            subject_span,
+                            object_span,
+                            verb,
+                            0.93,
+                            "spacy_passive_agent",
+                        ),
+                    })
+
+        nominal_relation = NOMINAL_EVENT_AGENT_RELATIONS.get(lemma)
+        if nominal_relation:
+            of_prep = next(
+                (child for child in verb.children if child.dep_ == "prep" and child.lemma_.casefold() == "of"),
+                None,
+            )
+            by_prep = next(
+                (child for child in verb.children if child.dep_ == "prep" and child.lemma_.casefold() == "by"),
+                None,
+            )
+            subject_token = next(
+                (child for child in (of_prep.children if of_prep is not None else []) if child.dep_ == "pobj"),
+                None,
+            )
+            agent_token = next(
+                (child for child in (by_prep.children if by_prep is not None else []) if child.dep_ == "pobj"),
+                None,
+            )
+            if subject_token is not None and agent_token is not None:
+                subject_span = _dependency_span(doc, subject_token)
+                object_span = _dependency_span(doc, agent_token)
+                subject_text = subject_span.text.strip(" .,:;!?\"'")
+                object_text = object_span.text.strip(" .,:;!?\"'")
+                if subject_text and object_text:
+                    candidate_predicate, assembled_predicate = nominal_relation
+                    output.append({
+                        "subject": subject_text,
+                        "predicate": candidate_predicate,
+                        "object": object_text,
+                        "evidence": doc.text,
+                        "confidence": 0.92,
+                        "source": "spacy_event_agent",
+                        "features": _dependency_frame_features(
+                            subject_span,
+                            object_span,
+                            verb,
+                            0.92,
+                            "spacy_event_agent",
+                            assembled_predicate=assembled_predicate,
+                        ),
+                    })
+
+        if verb.dep_ != "appos":
+            continue
+        alias_start = verb.left_edge.i
+        alias_end = verb.right_edge.i + 1
+        if (
+            alias_start <= 0
+            or alias_end >= len(doc)
+            or doc[alias_start - 1].text != "("
+            or doc[alias_end].text != ")"
+        ):
+            continue
+        subject_span = _dependency_span(doc, verb.head)
+        object_span = doc[alias_start:alias_end]
+        subject_text = subject_span.text.strip(" .,:;!?\"'")
+        object_text = object_span.text.strip(" .,:;!?\"'")
+        object_tokens = [token for token in object_span if not token.is_punct and not token.is_space]
+        if (
+            not subject_text
+            or not object_text
+            or any(token.like_num for token in object_tokens)
+            or not any(token.pos_ == "PROPN" for token in object_tokens)
+        ):
+            continue
+        output.append({
+            "subject": subject_text,
+            "predicate": "alias_of",
+            "object": object_text,
+            "evidence": doc.text,
+            "confidence": 0.91,
+            "source": "spacy_parenthetical_alias",
+            "features": _dependency_frame_features(
+                subject_span,
+                object_span,
+                verb,
+                0.91,
+                "spacy_parenthetical_alias",
+            ),
+        })
+
+    return output
+
+
+def generate_single_pass_dependency_frames(doc, max_frames_per_sentence=8):
+    """Extract grounded frames from one spaCy parse without nested nlp calls."""
+    output = []
+    noun_chunks = list(doc.noun_chunks)
+
+    for sentence in doc.sents:
+        sentence_spans = [(span, "entity") for span in sentence.ents]
+        sentence_spans.extend(
+            (span, "noun_chunk")
+            for span in noun_chunks
+            if span.start >= sentence.start and span.end <= sentence.end
+        )
+        for token in sentence:
+            if token.dep_ not in SINGLE_PASS_DIRECT_OBJECT_DEPS | {"pobj", "obl", "npadvmod"}:
+                continue
+            subtree = sorted(token.subtree, key=lambda item: item.i)
+            if subtree and subtree[-1].i + 1 - subtree[0].i <= 20:
+                sentence_spans.append((doc[subtree[0].i:subtree[-1].i + 1], "argument"))
+
+        deduped_spans = {}
+        for span, kind in sentence_spans:
+            key = (span.start, span.end)
+            current = deduped_spans.get(key)
+            if current is None or (kind == "entity" and current[1] != "entity"):
+                deduped_spans[key] = (span, kind)
+        sentence_spans = list(deduped_spans.values())
+
+        def containing_span(token, prefer_long=False):
+            matches = [span for span, _ in sentence_spans if span.start <= token.i < span.end]
+            if not matches:
+                return doc[token.i:token.i + 1]
+            if prefer_long:
+                return max(matches, key=lambda span: span.end - span.start)
+            return min(matches, key=lambda span: span.end - span.start)
+
+        def expand_nominal_span(span):
+            """Include stable ``of`` complements and artwork/facility suffixes."""
+            start, end = span.start, span.end
+            root = span.root
+            for child in root.children:
+                if child.dep_ == "prep" and child.lemma_.casefold() == "of":
+                    subtree = sorted(child.subtree, key=lambda item: item.i)
+                    if subtree and subtree[-1].i + 1 - start <= 12:
+                        end = max(end, subtree[-1].i + 1)
+            if end < sentence.end:
+                suffix = doc[end]
+                if suffix.pos_ in {"NOUN", "PROPN"} and suffix.lemma_.casefold() in {
+                    "mural", "painting", "artwork", "album", "book", "novel", "film",
+                    "song", "library", "stadium", "building",
+                }:
+                    end += 1
+            return doc[start:end]
+
+        def subject_token_for(verb):
+            current = verb
+            for _ in range(5):
+                subjects = [
+                    child for child in current.children
+                    if child.dep_ in {"nsubj", "nsubjpass", "csubj"}
+                ]
+                if subjects:
+                    return subjects[0]
+                if current.dep_ == "relcl" and current.head.i != current.i:
+                    return current.head
+                if current.head.i == current.i or current.head.pos_ not in {"VERB", "AUX"}:
+                    break
+                current = current.head
+            return None
+
+        ranked = []
+        for span, kind in sentence_spans:
+            object_text = span.text.strip(" .,:;!?\"'")
+            lexical = [token for token in span if not token.is_stop and not token.is_punct and not token.is_space]
+            if not object_text or len(object_text) > 160 or not lexical:
+                continue
+
+            current = span.root
+            dependency_path = []
+            governing_verb = None
+            preposition = ""
+            while current.head.i != current.i:
+                dependency_path.append(current.dep_)
+                if current.head.pos_ == "ADP":
+                    preposition = current.head.lemma_.casefold()
+                if current.head.pos_ in {"VERB", "AUX"}:
+                    governing_verb = current.head
+                    break
+                current = current.head
+            if governing_verb is None or any(dep not in SINGLE_PASS_ARGUMENT_DEPS for dep in dependency_path):
+                continue
+
+            governing_lemma = governing_verb.lemma_.casefold()
+            if governing_lemma in {"design", "create", "write"} and preposition and preposition != "by":
+                continue
+
+            if governing_lemma not in {"design", "create", "write", "locate"}:
+                object_text = re.split(
+                    r"\s+(?:designed|created|written|located)\s+by\b",
+                    object_text,
+                    maxsplit=1,
+                    flags=re.IGNORECASE,
+                )[0].strip(" .,:;!?\"'")
+                if not object_text:
+                    continue
+
+            subject_token = subject_token_for(governing_verb)
+            if subject_token is None:
+                prior_nominals = [
+                    candidate for candidate, _ in sentence_spans
+                    if candidate.end <= governing_verb.i
+                    and candidate.end <= span.start
+                    and any(token.pos_ in {"NOUN", "PROPN"} for token in candidate)
+                ]
+                if not prior_nominals:
+                    continue
+                subject_span = max(prior_nominals, key=lambda candidate: candidate.end)
+                subject_token = subject_span.root
+            else:
+                subject_span = containing_span(subject_token, prefer_long=True)
+            subject_span = expand_nominal_span(subject_span)
+            subject_text = subject_span.text.strip(" .,:;!?\"'")
+            if not subject_text or _single_pass_key(subject_text) in SINGLE_PASS_PRONOUNS:
+                prior = [
+                    candidate for candidate, _ in sentence_spans
+                    if candidate.end <= subject_token.i
+                    and _single_pass_key(candidate.text) not in SINGLE_PASS_PRONOUNS
+                ]
+                if not prior:
+                    continue
+                subject_span = max(prior, key=lambda candidate: candidate.end)
+                subject_text = subject_span.text.strip(" .,:;!?\"'")
+
+            if span.start >= subject_span.start and span.end <= subject_span.end:
+                continue
+            if _single_pass_key(object_text) in SINGLE_PASS_PRONOUNS:
+                continue
+
+            predicate = governing_verb.lemma_.casefold()
+            if preposition:
+                predicate = f"{predicate} {preposition}"
+            subject_key = _single_pass_key(subject_text)
+            object_key = _single_pass_key(object_text)
+            if not subject_key or not object_key or subject_key == object_key:
+                continue
+
+            subject_nominal = any(token.pos_ in {"NOUN", "PROPN", "NUM"} for token in subject_span)
+            object_nominal = any(token.pos_ in {"NOUN", "PROPN", "NUM", "ADJ"} for token in span)
+            entity_label = getattr(span, "label_", "")
+            direct_bonus = 5.0 if span.root.dep_ in {
+                "dobj", "obj", "attr", "oprd", "dative", "acomp", "pobj", "obl", "npadvmod"
+            } else 0.0
+            answer_entity_bonus = 6.0 if entity_label in {
+                "PERSON", "ORG", "GPE", "LOC", "FAC", "EVENT", "WORK_OF_ART",
+                "DATE", "TIME", "CARDINAL", "ORDINAL", "MONEY", "PERCENT", "QUANTITY",
+            } else (3.0 if kind == "entity" else 0.0)
+            priority = direct_bonus + answer_entity_bonus + min(4.0, len(lexical)) - 0.5 * len(dependency_path)
+            answer_type_hint = {
+                "DATE": "DATE_TIME", "TIME": "DATE_TIME", "CARDINAL": "NUMBER",
+                "ORDINAL": "NUMBER", "MONEY": "NUMBER", "PERCENT": "PERCENT",
+                "QUANTITY": "NUMBER",
+            }.get(entity_label, "")
+            features = {
+                "single_pass_dependency": True,
+                "preserve_subject_span": True,
+                "preserve_object_span": True,
+                "predicate_surface": governing_verb.text,
+                "predicate_lemma": predicate,
+                "predicate_grounded": True,
+                "subject_span": [subject_span.start_char - sentence.start_char, subject_span.end_char - sentence.start_char],
+                "object_span": [span.start_char - sentence.start_char, span.end_char - sentence.start_char],
+                "span_grounding": 1.0,
+                "subject_quality": 0.90 if subject_nominal else 0.65,
+                "object_quality": 0.90 if object_nominal else 0.65,
+                "subject_has_nominal": subject_nominal,
+                "object_has_nominal": object_nominal,
+                "subject_clause_like": False,
+                "object_clause_like": span.root.dep_ in {"ccomp", "xcomp"},
+                "subject_canonical": subject_key,
+                "object_canonical": object_key,
+                "argument_completeness": 0.90,
+                "argument_specificity": 0.75 if kind == "entity" else 0.60,
+                "relation_grounding": {
+                    "method": "spacy_single_pass",
+                    "verb_index": int(governing_verb.i - sentence.start),
+                    "confidence": 0.84,
+                },
+                "relation_grounding_score": 0.84,
+                "negated": any(child.dep_ == "neg" for child in governing_verb.children),
+                "modal": any(child.tag_ == "MD" for child in governing_verb.children),
+            }
+            if answer_type_hint:
+                features["answer_type_hint"] = answer_type_hint
+            ranked.append((priority, {
+                "subject": subject_text,
+                "predicate": predicate,
+                "object": object_text,
+                "evidence": sentence.text,
+                "confidence": 0.84,
+                "source": "spacy_single_pass",
+                "features": features,
+            }))
+
+        seen = set()
+        kept = 0
+        for _, frame in sorted(ranked, key=lambda item: item[0], reverse=True):
+            key = (
+                _single_pass_key(frame["subject"]),
+                _single_pass_key(frame["predicate"]),
+                _single_pass_key(frame["object"]),
+            )
+            if key in seen:
+                continue
+            seen.add(key)
+            output.append(frame)
+            kept += 1
+            if kept >= max_frames_per_sentence:
+                break
+    return output
 
 
 def _phrase_span(sentence: str, phrase: str):
@@ -332,6 +1256,42 @@ def _infer_endpoint_type(text, sentence):
     for ent in sentence_doc.ents:
         if gb.normalize_space(ent.text).casefold() == text_key:
             return gb.normalize_spacy_entity_label(ent.text, ent.label_, ent.text)
+
+    # spaCy can split multi-part names such as ``Muawiya ibn Abi Sufyan`` into
+    # separate PERSON entities. Recover only compact all-PROPN names whose
+    # non-entity tokens are recognised name particles; broad CONCEPT bypasses
+    # would let long extraction artifacts through node validation.
+    phrase_tokens = [
+        token
+        for token in phrase_doc
+        if not token.is_space and not token.is_punct
+    ]
+    span_start, span_end = _phrase_span(sentence, text)
+    overlapping_entities = [
+        ent
+        for ent in sentence_doc.ents
+        if span_start is not None
+        and span_end is not None
+        and ent.start_char < span_end
+        and ent.end_char > span_start
+    ]
+    person_tokens = {
+        token.text.casefold()
+        for ent in overlapping_entities
+        if ent.label_ == "PERSON"
+        for token in ent
+        if token.is_alpha
+    }
+    incompatible_labels = {"ORG", "GPE", "LOC", "FAC", "WORK_OF_ART"}
+    name_particles = {"ibn", "bin", "bint", "al", "el", "da", "de", "del", "di", "du", "la", "le", "van", "von"}
+    if (
+        2 <= len(phrase_tokens) <= 5
+        and all(token.pos_ == "PROPN" for token in phrase_tokens)
+        and person_tokens
+        and not any(ent.label_ in incompatible_labels for ent in overlapping_entities)
+        and all(token.text.casefold() in person_tokens | name_particles for token in phrase_tokens)
+    ):
+        return gb.normalize_spacy_entity_label(text, "PERSON", sentence)
     return gb.detect_phrase_type(text, phrase_doc)
 
 
@@ -453,6 +1413,11 @@ def _endpoint_node_candidate(text, sentence, role, triple, keyword_scores):
     node_type = _infer_endpoint_type(text, sentence)
     keybert_score = _keyword_score_for_phrase(text, keyword_scores)
     supporting_score = max(0.0, min(1.0, float(triple.get("score", triple.get("confidence", 0.0)) or 0.0)))
+    triple_sources = {
+        source
+        for source in str(triple.get("source", "")).split("+")
+        if source
+    }
     return NodeCandidate(
         text=text,
         source="triple_endpoint",
@@ -472,7 +1437,9 @@ def _endpoint_node_candidate(text, sentence, role, triple, keyword_scores):
             "triple_score": supporting_score,
             "supporting_triple_score": supporting_score,
             "triple_confidence": float(triple.get("confidence", 0.0) or 0.0),
+            "answer_type_hint": str(triple.get("answer_type_hint", "")),
             "keybert_support": bool(keybert_score > 0.0),
+            "preserve_endpoint_span": bool(triple_sources & PRECISE_ENDPOINT_SPAN_SOURCES),
         },
     )
 
@@ -550,7 +1517,7 @@ def generate_node_candidates(segments, triples=None, keyword_limit=6, min_keyber
     return candidates
 
 
-def generate_triple_candidates(segments):
+def generate_triple_candidates(segments, context_title=""):
     """Generate raw relation candidates from spaCy dependency rules."""
     from . import graph_builder as gb
 
@@ -565,6 +1532,8 @@ def generate_triple_candidates(segments):
         "rebel_skipped_over_budget": 0,
         "rebel_postprocess_errors": 0,
         "surface_rule_errors": 0,
+        "single_pass_frames": 0,
+        "single_pass_errors": 0,
         "sentence_errors": 0,
         "rebel_error": "",
         "rebel_model": "",
@@ -797,17 +1766,36 @@ def generate_triple_candidates(segments):
             features["negated"] = True
         return features
 
-    def add_light_candidate(subject_text, predicate_text, object_text, source, sentence, confidence=0.78):
+    def clean_context_title(text):
+        text = gb.normalize_space(str(text or "").replace("_", " "))
+        text = gb.re.sub(r"\s*\([^)]*\)", "", text)
+        return clean_phrase(text)
+
+    contextual_subjects = {"album": "", "context": clean_context_title(context_title)}
+
+    def contextual_subject(subject_text):
+        key = gb.normalize_space(subject_text).casefold()
+        if key in {"which", "it"} and contextual_subjects.get("album"):
+            return contextual_subjects["album"]
+        return subject_text
+
+    def add_light_candidate(subject_text, predicate_text, object_text, source, sentence, confidence=0.78, extra_features=None):
+        extra_features = dict(extra_features or {})
+        subject_text = contextual_subject(subject_text)
         original_subject = clean_phrase(subject_text)
-        original_object = clean_phrase(object_text)
-        subject_text = best_argument_span(original_subject, sentence, role="subject")
-        if predicate_text == "publication_frequency":
+        preserve_subject_span = bool(extra_features.get("preserve_subject_span"))
+        preserve_object_span = bool(extra_features.get("preserve_object_span"))
+        original_object = gb.normalize_space(object_text).strip(" .,:;!?") if preserve_object_span else clean_phrase(object_text)
+        subject_text = original_subject if preserve_subject_span else best_argument_span(original_subject, sentence, role="subject")
+        if predicate_text == "publication_frequency" or preserve_object_span:
             object_text = original_object
         else:
             object_text = best_argument_span(original_object, sentence, role="object")
         if not subject_text or not object_text:
             return
         features = light_features(subject_text, predicate_text, object_text, sentence, confidence)
+        if extra_features:
+            features.update(extra_features)
         if subject_text != original_subject:
             features["repaired_subject_from"] = original_subject
         if object_text != original_object:
@@ -903,43 +1891,6 @@ def generate_triple_candidates(segments):
             flush=True,
         )
 
-    surface_patterns = [
-        (r"(?P<subj>[A-Z][^;:]{1,140}?)\s+(?:is|are|was|were)\s+completed\s+in\s+(?P<obj>(?:18|19|20)\d{2}|[A-Z][A-Za-z]+\s+(?:18|19|20)\d{2})", "completed_in", "spacy_surface_completed", 0.88),
-        (r"(?P<subj>[A-Z][^;:]{1,140}?)\s+(?:is|are|was|were)\s+(?:designed|created)\s+by\s+(?P<obj>[A-Z][^.;:]{1,90})", "created_by", "spacy_surface_creator", 0.88),
-        (r"(?P<subj>[A-Z][^;:]{1,140}?)\s+(?:is|are|was|were)\s+(?:also\s+)?known\s+as\s+(?P<obj>[^.;:]{2,90})", "known_as", "spacy_surface_known_as", 0.86),
-        (r"(?P<subj>[A-Z][^;:]{1,140}?)\s+(?:is|are|was|were)\s+(?:near|close\s+to|adjacent\s+to|in\s+proximity\s+to)\s+(?P<obj>[A-Z][^.;:]{1,90})", "proximity_to", "spacy_surface_proximity", 0.84),
-        (r"(?P<subj>[A-Z][^;:]{1,140}?)\s+(?:is|are|was|were)\s+divided\s+between\s+(?P<obj>[^.;:]{2,140})", "divided_between", "spacy_surface_divided_between", 0.82),
-        (r"(?P<subj>[A-Z][^;:]{1,140}?)\s+(?:houses|house|housed)\s+(?P<obj>[^.;:]{2,120})", "houses", "spacy_surface_houses", 0.84),
-        (r"(?P<subj>[A-Z][^;:]{1,140}?)\s+(?:is|are|was|were)\s+designed\s+to\s+house\s+(?P<obj>[^.;:]{2,120})", "houses", "spacy_surface_houses", 0.82),
-        (r"(?P<subj>[A-Z][^.;:]{1,90}?)\s+(?:include|includes|included)\s+(?P<obj>[^.;:]{2,160})", "include", "spacy_surface_include", 0.82),
-        (r"(?P<subj>[A-Z][^.;:]{1,90}?)\s+(?:run|runs|ran)\s+(?P<obj>[^.;:]{2,140})", "run", "spacy_surface_rule", 0.78),
-        (r"(?P<subj>[A-Z][^.;:]{1,90}?)\s+(?:has|have|had)\s+(?P<obj>[^.;:]{2,140})", "have", "spacy_surface_rule", 0.76),
-        (r"(?P<subj>[A-Z][^.;:]{1,90}?)\s+(?:made|makes)\s+(?:its|their|a|an)?\s*(?P<obj>debut[^.;:]{0,80})", "made_debut", "spacy_surface_idiom", 0.82),
-    ]
-    frequency_pattern = (
-        r"(?P<subj>[A-Z][^.;:]{1,90}?)\s+(?:is|are|was|were)?\s*"
-        r"(?:issued|released|published|printed|distributed)\s+"
-        r"(?P<obj>twice monthly|twice a year|once a year|annually|daily|weekly|monthly|biweekly|quarterly)"
-    )
-    apposition_patterns = [
-        (
-            r"(?P<type>\b(?:an?|the|other)?\s*(?:liberal|conservative|undergraduate|student[- ]run)?\s*"
-            r"(?:newspaper|paper|magazine|journal|yearbook|publication|outlet)"
-            r"(?:\s+for\s+[^,.;]{1,60})?)\s*,\s*"
-            r"(?P<title>[A-Z][A-Za-z0-9'&-]*(?:\s+[A-Z][A-Za-z0-9'&-]*){0,4})",
-            "spacy_surface_apposition",
-            0.86,
-        ),
-        (
-            r"(?P<type>\b(?:liberal|conservative|undergraduate|student[- ]run)?\s*"
-            r"(?:newspaper|paper|magazine|journal|yearbook|publication|outlet))\s+"
-            r"(?P<title>[A-Z][A-Za-z0-9'&-]*(?:\s+[A-Z][A-Za-z0-9'&-]*){0,4})\s+"
-            r"(?:was|were|is|are|began|went|made|published|released)",
-            "spacy_surface_apposition",
-            0.84,
-        ),
-    ]
-
     rebel_openie = None
     if gb.USE_TRANSFORMER_OPENIE:
         requested_rebel_device = gb.os.environ.get("TRAINMCQ_REBEL_DEVICE", "cuda:0")
@@ -973,62 +1924,82 @@ def generate_triple_candidates(segments):
         print(f"Triple extraction: sentence {stats['sentences']}/{len(segments)}", flush=True)
         sentence_candidates = []
         text = gb.normalize_space(sentence)
+        update_surface_context(text, contextual_subjects)
+
+        try:
+            print(
+                f"Triple extraction: single-pass parse start sentence {stats['sentences']}/{len(segments)}",
+                flush=True,
+            )
+            sentence_doc = gb.nlp(text)
+            single_pass_frames = generate_single_pass_dependency_frames(
+                sentence_doc,
+                max_frames_per_sentence=12,
+            )
+            targeted_frames = generate_targeted_dependency_frames(sentence_doc)
+            structural_modifier_frames = generate_structural_modifier_frames(sentence_doc)
+            for frame in single_pass_frames + targeted_frames + structural_modifier_frames:
+                add_candidate(
+                    frame["subject"],
+                    frame["predicate"],
+                    frame["object"],
+                    frame["source"],
+                    frame["evidence"],
+                    frame["confidence"],
+                    frame["features"],
+                )
+            stats["single_pass_frames"] += len(single_pass_frames) + len(targeted_frames) + len(structural_modifier_frames)
+            print(
+                f"Triple extraction: single-pass parse done sentence {stats['sentences']}/{len(segments)}; "
+                f"frames={len(single_pass_frames) + len(targeted_frames) + len(structural_modifier_frames)}",
+                flush=True,
+            )
+        except Exception as error:
+            stats["single_pass_errors"] += 1
+            print(
+                f"Triple extraction: single-pass parse failed sentence {stats['sentences']}/{len(segments)}: {error}",
+                flush=True,
+            )
 
         if rebel_openie is not None:
             add_rebel_candidates(text, rebel_openie, stats["sentences"], len(segments))
         elif gb.USE_TRANSFORMER_OPENIE and stats.get("rebel_error") == "cpu_inference_skipped":
             stats["rebel_skipped_cpu"] += 1
 
-        try:
-            for match in gb.re.finditer(frequency_pattern, text, flags=gb.re.IGNORECASE):
-                add_light_candidate(
-                    match.group("subj"),
-                    "publication_frequency",
-                    match.group("obj"),
-                    "spacy_surface_frequency",
-                    sentence,
-                    0.84,
-                )
-        except Exception as error:
-            stats["surface_rule_errors"] += 1
-            print(
-                f"Triple extraction: frequency rule failed sentence {stats['sentences']}/{len(segments)}: {error}",
-                flush=True,
-            )
+        # The legacy dependency extractor repeatedly invokes spaCy from nested
+        # validation helpers and is a known hang point after REBEL inference.
+        print(
+            f"Triple extraction: lightweight surface rules start sentence {stats['sentences']}/{len(segments)}",
+            flush=True,
+        )
 
         try:
-            for pattern, predicate, source, confidence in surface_patterns:
-                for match in gb.re.finditer(pattern, text, flags=gb.re.IGNORECASE):
-                    subject_text = match.group("subj")
-                    for object_text in split_objects(match.group("obj"), predicate):
-                        add_light_candidate(subject_text, predicate, object_text, source, sentence, confidence)
+            for emission in iter_surface_emissions(text, contextual_subjects):
+                objects = (
+                    split_objects(emission["object"], emission["predicate"])
+                    if emission.get("split")
+                    else [emission["object"]]
+                )
+                for object_text in objects:
+                    add_light_candidate(
+                        emission["subject"],
+                        emission["predicate"],
+                        object_text,
+                        emission["source"],
+                        sentence,
+                        emission["confidence"],
+                        extra_features=emission.get("features"),
+                    )
         except Exception as error:
             stats["surface_rule_errors"] += 1
             print(
                 f"Triple extraction: surface rule failed sentence {stats['sentences']}/{len(segments)}: {error}",
                 flush=True,
             )
-
-        try:
-            for pattern, source, confidence in apposition_patterns:
-                for match in gb.re.finditer(pattern, text, flags=gb.re.IGNORECASE):
-                    title = clean_phrase(match.group("title"))
-                    type_text = clean_phrase(match.group("type"))
-                    if not title or not type_text:
-                        continue
-                    if gb.canonical_phrase(title) == gb.canonical_phrase(type_text):
-                        continue
-                    add_light_candidate(title, "instance_of", type_text, source, sentence, confidence)
-        except Exception as error:
-            stats["surface_rule_errors"] += 1
-            print(
-                f"Triple extraction: apposition rule failed sentence {stats['sentences']}/{len(segments)}: {error}",
-                flush=True,
-            )
-
         candidates.extend(sentence_candidates)
         print(
-            f"Triple extraction: sentence {stats['sentences']}/{len(segments)} done; raw_candidates={len(sentence_candidates)}",
+            f"Triple extraction: lightweight surface rules done sentence {stats['sentences']}/{len(segments)}; "
+            f"raw_candidates={len(sentence_candidates)}",
             flush=True,
         )
     return candidates, stats
@@ -1052,7 +2023,9 @@ def generate_link_candidates(nodes, threshold=0.86):
     def type_suffix_alias(left, right):
         suffixes = gb.PUBLICATION_CONTEXT_WORDS | {
             "university", "college", "school", "institute", "team", "company",
-            "organization", "institution",
+            "organization", "institution", "mural", "painting", "artwork", "sculpture",
+            "song", "album", "novel", "book", "film", "movie", "library", "stadium",
+            "building",
         }
         articles = {"the", "a", "an"}
         left_tokens = [
@@ -1069,6 +2042,13 @@ def generate_link_candidates(nodes, threshold=0.86):
             return False
         short, long = (left_tokens, right_tokens) if len(left_tokens) < len(right_tokens) else (right_tokens, left_tokens)
         return long[:-1] == short and long[-1] in suffixes
+
+    def descriptor_alias_key(text):
+        text = gb.normalize_space(text)
+        text = gb.re.sub(r"(?i)^\s*(?:the|a|an)\s+", "", text)
+        text = gb.re.sub(r"(?i)^\s*\d+(?:\s*[- ]\s*)story\s+", "", text)
+        text = gb.re.sub(r"(?i)^\s*(?:artist|architect|author|designer|creator)\s+", "", text)
+        return gb.compact_match_key(text)
 
     clean_nodes = [dict(node) for node in nodes if gb.normalize_space(node.get("name", ""))]
     candidates = []
@@ -1096,6 +2076,8 @@ def generate_link_candidates(nodes, threshold=0.86):
             semantic = float(sims[i][j])
             alias_left = alias_key(left.get("name", ""))
             alias_right = alias_key(right.get("name", ""))
+            descriptor_left = descriptor_alias_key(left.get("name", ""))
+            descriptor_right = descriptor_alias_key(right.get("name", ""))
 
             sources = []
             if left_name.casefold() == right_name.casefold():
@@ -1106,6 +2088,8 @@ def generate_link_candidates(nodes, threshold=0.86):
                 sources.append(("article_or_possessive_alias", 0.96))
             if type_suffix_alias(left_name, right_name):
                 sources.append(("type_suffix_alias", 0.92))
+            if descriptor_left and descriptor_left == descriptor_right and compact_left != compact_right:
+                sources.append(("numeric_descriptor_alias", 0.95))
             left_acronym = acronym(left.get("name", ""))
             right_acronym = acronym(right.get("name", ""))
             if left_acronym and left_acronym == compact_right:

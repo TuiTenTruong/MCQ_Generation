@@ -1,5 +1,7 @@
 """Soft scoring phase for validated graph candidates."""
 
+from .pipeline_config import source_metadata, source_reliability
+
 
 def score_node(candidate):
     """Score a valid node candidate without deciding hard validity."""
@@ -10,11 +12,12 @@ def score_node(candidate):
         keybert_score=candidate.keybert_score,
         node_type=candidate.normalized_label,
     )
-    source_reliability = float(candidate.features.get("source_confidence", {
+    configured_reliability, source_info = source_reliability(candidate.source, candidate.features)
+    source_reliability_score = float(candidate.features.get("source_confidence", {
         "spacy_entity": 0.90,
         "noun_chunk": 0.70,
         "keybert": 0.40,
-    }.get(candidate.source, 0.30)))
+    }.get(candidate.source, configured_reliability)))
     keybert_component = float(candidate.keybert_score) if candidate.source == "keybert" else 0.0
     mention_support = 1.0 if candidate.span_start is not None and candidate.span_end is not None else 0.0
     edge_support = float(candidate.features.get("edge_support", 0.0))
@@ -22,20 +25,22 @@ def score_node(candidate):
     if edge_support > 0.0:
         final_score = (
             0.35 * quality
-            + 0.20 * source_reliability
+            + 0.20 * source_reliability_score
             + 0.30 * supporting_triple_score
             + 0.15 * mention_support
         )
     else:
         final_score = (
             0.55 * quality
-            + 0.25 * source_reliability
+            + 0.25 * source_reliability_score
             + 0.20 * keybert_component
         )
     final_score = max(0.0, min(1.0, final_score))
     candidate.scores = {
         "node_quality": float(quality),
-        "source_reliability": float(source_reliability),
+        "source_reliability": float(source_reliability_score),
+        "source_family": source_info["source_family"],
+        "pattern_id": source_info["pattern_id"],
         "keybert_score": float(candidate.keybert_score),
         "mention_support": float(mention_support),
         "edge_support": float(edge_support),
@@ -66,6 +71,9 @@ def _predicate_grounding_score(candidate):
 def _argument_completeness(candidate):
     from . import graph_builder as gb
 
+    if candidate.features.get("single_pass_dependency"):
+        return float(candidate.features.get("argument_completeness", 0.90))
+
     values = [
         candidate.features.get("aligned_subject", candidate.subject_text),
         candidate.features.get("aligned_object", candidate.object_text),
@@ -93,6 +101,9 @@ def _argument_completeness(candidate):
 
 def _argument_specificity(candidate):
     from . import graph_builder as gb
+
+    if candidate.features.get("single_pass_dependency"):
+        return float(candidate.features.get("argument_specificity", 0.65))
 
     values = [
         candidate.features.get("aligned_subject", candidate.subject_text),
@@ -123,28 +134,19 @@ def score_triple(candidate):
         span_grounding = 0.5 * subject_quality + 0.5 * object_quality
     argument_quality = _argument_completeness(candidate)
     predicate_grounding = _predicate_grounding_score(candidate)
-    source_reliability = {
-        "spacy_idiom": 0.90,
-        "spacy_prep_combined": 0.88,
-        "spacy_frequency": 0.86,
-        "spacy_surface_frequency": 0.86,
-        "spacy_surface_apposition": 0.86,
-        "spacy_surface_copula": 0.82,
-        "spacy_surface_divided_between": 0.88,
-        "spacy_surface_houses": 0.86,
-        "spacy_surface_known_as": 0.86,
-        "spacy_surface_proximity": 0.84,
-        "spacy_surface_completed": 0.88,
-        "spacy_surface_creator": 0.88,
-        "spacy_surface_include": 0.82,
-        "spacy_surface_idiom": 0.82,
-        "spacy_surface_rule": 0.76,
-        "spacy_prep": 0.85,
-        "spacy_rule_combined": 0.80,
-        "spacy_xcomp": 0.75,
-        "spacy_rule": 0.70,
-        "rebel_openie": 0.78,
-    }.get(candidate.source, 0.45)
+    relation_grounding = dict(candidate.features.get("relation_grounding", {}) or {})
+    relation_grounding_score = float(candidate.features.get("relation_grounding_score", 0.0) or 0.0)
+    relation_grounding_method = str(relation_grounding.get("method", ""))
+    relation_pattern_grounded = (
+        relation_grounding_score >= 0.80
+        and (
+            str(candidate.source or "").startswith("spacy_surface")
+            or relation_grounding_method.startswith("surface_pattern")
+        )
+    )
+    if relation_pattern_grounded:
+        predicate_grounding = max(predicate_grounding, relation_grounding_score)
+    source_reliability_score, source_info = source_reliability(candidate.source, candidate.features)
     specificity = _argument_specificity(candidate)
     source_agreement = float(candidate.features.get("source_agreement", 0.0))
     confidence = float(candidate.raw_confidence or 0.0)
@@ -158,9 +160,9 @@ def score_triple(candidate):
         penalties += 0.25
     if candidate.features.get("unresolved_coreference"):
         penalties += 0.30
-    if not candidate.features.get("predicate_grounded", True):
+    if not candidate.features.get("predicate_grounded", True) and not relation_pattern_grounded:
         penalties += 0.20
-    if float(candidate.features.get("relation_grounding_score", 0.0) or 0.0) < 0.50:
+    if relation_grounding_score < 0.50:
         penalties += 0.10
     if candidate.features.get("attribution"):
         penalties += 0.15
@@ -176,7 +178,7 @@ def score_triple(candidate):
         + 0.15 * syntactic_confidence
         + 0.10 * source_agreement
         + 0.10 * specificity
-        + 0.05 * source_reliability
+        + 0.05 * source_reliability_score
         - penalties
     )
     final_score = max(0.0, min(1.0, final_score))
@@ -185,10 +187,13 @@ def score_triple(candidate):
         "span_grounding": float(span_grounding),
         "argument_quality": float(argument_quality),
         "predicate_grounding": float(predicate_grounding),
-        "relation_grounding": dict(candidate.features.get("relation_grounding", {}) or {}),
-        "relation_grounding_score": float(candidate.features.get("relation_grounding_score", 0.0) or 0.0),
+        "relation_grounding": relation_grounding,
+        "relation_grounding_score": float(relation_grounding_score),
+        "predicate_grounding_from_relation_pattern": bool(relation_pattern_grounded),
         "syntactic_confidence": float(syntactic_confidence),
-        "source_reliability": float(source_reliability),
+        "source_reliability": float(source_reliability_score),
+        "source_family": source_info["source_family"],
+        "pattern_id": source_info["pattern_id"],
         "specificity": float(specificity),
         "source_agreement": float(source_agreement),
         "modal": bool(candidate.features.get("modal")),
@@ -213,15 +218,19 @@ def score_link(candidate):
         "exact_canonical": 1.0,
         "article_or_possessive_alias": 0.96,
         "type_suffix_alias": 0.92,
+        "numeric_descriptor_alias": 0.95,
         "acronym": 0.94,
         "embedding_similarity_90": max(0.90, float(candidate.raw_score)),
     }.get(candidate.source, candidate.raw_score)
     final_score = max(float(candidate.raw_score), float(source_floor), lexical * 0.65 + semantic * 0.35)
     final_score = max(0.0, min(1.0, final_score))
+    source_info = source_metadata(candidate.source, candidate.features)
     candidate.scores = {
         "link_lexical_score": lexical,
         "link_semantic_score": semantic,
         "raw_score": float(candidate.raw_score),
+        "source_family": source_info["source_family"],
+        "pattern_id": source_info["pattern_id"],
         "final_score": float(final_score),
     }
     candidate.final_score = float(final_score)

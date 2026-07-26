@@ -1,5 +1,5 @@
 from .runtime import nlp, random, re
-from .preprocess import normalize_space
+from .preprocess import normalize_space, is_deictic_nominal_mention
 from .graph_builder import canonical_phrase, rank_edges
 from .question_generator import (
     answer_type_satisfies_expected,
@@ -11,9 +11,12 @@ from .distractor_generator import (
     effective_answer_type,
     emergency_qwen_distractor_candidates,
     generate_distractors,
+    hard_distractor_rejection_reason,
     rank_candidates,
+    select_ranked_distractors,
     token_overlap_ratio,
 )
+from .semantic_validation import relation_evidence_support, question_relation_supported
 
 BAD_EDGE_OBJECTS = {
     "bias liberal newspaper", "observer independent", "independent publication does",
@@ -88,6 +91,9 @@ def validate_edge_for_question(edge):
         return False, "bad_predicate"
     if any(token in obj.split() for token in {"does", "began", "begin", "went"}):
         return False, "bad_object_tokens"
+    relation_supported, relation_reason, _ = relation_evidence_support(edge)
+    if not relation_supported:
+        return False, relation_reason or "relation_argument_not_supported"
     if not text_supported_by_evidence(edge.get("object", ""), evidence):
         return False, "object_not_supported_by_evidence"
     if predicate in {"instance of", "subclass of", "inception"}:
@@ -104,6 +110,8 @@ def validate_anchor_for_question(question_data):
     expected = question_data.get("expected_answer_type") or expected_answer_type_from_question(question_data.get("question", ""))
     if is_bad_anchor_text(anchor):
         return False, "bad_anchor_text"
+    if is_deictic_nominal_mention(anchor):
+        return False, "unresolved_deictic_anchor"
     if not text_supported_by_evidence(anchor, evidence):
         return False, "anchor_not_supported_by_evidence"
     if expected and not answer_type_satisfies_expected(fine, expected):
@@ -134,6 +142,10 @@ def verify_mcq(mcq, question_data, distractors):
         return False, "correct_answer_not_supported"
     if normalize_space(anchor).casefold() in normalize_space(question_data.get("question", "")).casefold():
         return False, "answer_leaks_in_question"
+    relation_supported, relation_reason = question_relation_supported(question_data)
+    if not relation_supported:
+        return False, relation_reason
+    hard_distractor_reasons = []
     for item in distractors:
         value = normalize_space(item.get("text", ""))
         if not value:
@@ -144,6 +156,12 @@ def verify_mcq(mcq, question_data, distractors):
             d_type = infer_fine_answer_type(value, answer_type, question_data.get("question", ""), evidence)
             if d_type not in PUBLICATION_TYPES and not value[:1].isupper():
                 return False, "publication_distractor_type_mismatch"
+        if normalize_space(question_data.get("requested_difficulty", "")).upper() == "HARD":
+            hard_reason = item.get("hard_rejection_reason") or hard_distractor_rejection_reason(question_data, item)
+            if hard_reason:
+                hard_distractor_reasons.append(hard_reason)
+    if hard_distractor_reasons:
+        return False, f"hard_distractor_failed:{hard_distractor_reasons[0]}"
     return True, ""
 
 def assemble_mcq(question_data, distractors):
@@ -164,6 +182,9 @@ def assemble_mcq(question_data, distractors):
         "effective_answer_type": effective_answer_type(question_data),
         "domain": question_data.get("domain", ""),
         "evidence": question_data["evidence"],
+        "predicate": question_data.get("predicate", ""),
+        "subject": question_data.get("subject", ""),
+        "object": question_data.get("object", ""),
         "edge_score": question_data["edge_score"],
         "claim_id": question_data.get("claim_id", ""),
         "claim_status": question_data.get("claim_status", ""),
@@ -174,9 +195,23 @@ def assemble_mcq(question_data, distractors):
         "keyword_overlap": question_data.get("keyword_overlap", ""),
         "focus_penalty": question_data.get("focus_penalty", ""),
         "focus_keyphrases": question_data.get("focus_keyphrases", []),
+        "supporting_edge_ids": question_data.get("supporting_edge_ids", []),
+        "supporting_path": question_data.get("supporting_path", []),
+        "supporting_evidence_sentences": question_data.get("supporting_evidence_sentences", []),
+        "supporting_subgraph_strategy": question_data.get("supporting_subgraph_strategy", ""),
+        "supporting_edge_count": question_data.get("supporting_edge_count", 0),
+        "relation_direction": question_data.get("relation_direction", ""),
         "question_source": question_data.get("question_source", "unknown"),
         "qwen_failure_reason": question_data.get("qwen_failure_reason", ""),
         "distractor_metadata": distractors,
+        "hard_distractor_count": sum(1 for item in distractors if item.get("hard_distractor")),
+        "distractor_hardness": [item.get("distractor_hardness", "") for item in distractors],
+        "distractor_hard_rejection_reasons": [item.get("hard_rejection_reason", "") for item in distractors],
+        "question_validity": "auto_pass",
+        "answer_correctness": "auto_pass",
+        "distractor_type_consistency": "auto_pass",
+        "overall_quality": "auto_pass",
+        "review_note": "Automatic evidence, relation, answer-type, and distractor gates passed; human review pending.",
     }
 
 
@@ -335,7 +370,7 @@ def generate_mcqs(graph, limit=10, min_distractors=3, context_text=None, focus_k
                     count=7,
                 )
                 all_candidates = rank_candidates(question_data, all_candidates + emergency_candidates)
-                selected = all_candidates[:3]
+                selected = select_ranked_distractors(question_data, all_candidates, 3)
 
             diagnostics.append({
                 "question_data": question_data,
