@@ -3,6 +3,7 @@
 from .candidate_generation import generate_link_candidates
 from .candidate_scoring import score_link
 from .candidate_validation import validate_link
+from .pipeline_config import canonical_relation
 
 
 def _node_source_reliability(node):
@@ -1148,12 +1149,14 @@ def assemble_graph(nodes, triples, topics=None):
             edge.setdefault("edge_role", "fact_relation")
             edge.setdefault("graph_level", "entity_to_entity")
             edge.setdefault("graph_projection", "direct_compat")
+            edge.update(canonical_relation(triple["predicate"]))
         else:
             graph.add_edge(
                 source,
                 target,
                 key=edge_key,
                 predicate=triple["predicate"],
+                **canonical_relation(triple["predicate"]),
                 subject=triple.get("subject", ""),
                 object=triple.get("object", ""),
                 weight=1,

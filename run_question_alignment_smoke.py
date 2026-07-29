@@ -392,11 +392,15 @@ def main() -> None:
     validate_shard_args(args.num_shards, args.shard_index)
     os.environ["TRAINMCQ_USE_REBEL"] = "1" if args.with_rebel else "0"
 
+    from trainmcq_pipeline.pipeline_config import assert_config_loaded
     from trainmcq_pipeline.pipeline import (
         load_squad_question_sample,
         run_squad_experiment,
         save_squad_baseline_outputs,
     )
+
+    manifest = assert_config_loaded()
+    print("Loaded graph config:", json.dumps(manifest, ensure_ascii=False), flush=True)
 
     args.output_dir.mkdir(parents=True, exist_ok=True)
 

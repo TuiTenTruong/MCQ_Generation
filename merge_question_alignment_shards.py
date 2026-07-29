@@ -44,7 +44,7 @@ def parse_args() -> argparse.Namespace:
         default="strict",
         help=(
             "SFT filtering policy used when re-exporting the merged bundle. "
-            "Use oracle_assisted for real SQuAD+HotpotQA source runs."
+            "Use oracle_assisted only for diagnostics; strict is the production SFT default."
         ),
     )
     parser.add_argument("--seed", type=int, default=40)

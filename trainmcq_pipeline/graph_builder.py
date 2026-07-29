@@ -1026,49 +1026,11 @@ def normalize_predicate(predicate, object_text="", evidence=""):
     if base in {"house", "houses", "housed", "design to house", "be design to house", "designed to house"}:
         return "houses"
 
-    return normalize_space(base).replace(" ", "_") if base in {
-        "publication frequency",
-        "certification count",
-        "contains anthem",
-        "sold to",
-        "sold year",
-        "design named",
-        "acquired in",
-        "under command of",
-        "escaped under cover of",
-        "given wide currency by",
-        "described as",
-        "distance from richmond km",
-        "drive time to williamsburg",
-        "airline count",
-        "passenger traffic increase percent",
-        "direction from richmond",
-        "became dominant about",
-        "founded in",
-        "caused by",
-        "starred as in",
-        "never returned to",
-        "instrument type",
-        "renovated as",
-        "merged from",
-        "ore reserve million tonnes",
-        "became science focus in",
-        "breached in",
-        "uses apparatus",
-        "charged with",
-        "died in",
-        "second policy goal",
-        "confrontation with",
-        "defended by",
-        "instance of",
-        "subclass of",
-        "alias of",
-        "published in",
-        "completed in",
-        "designed by",
-        "created by",
-        "started production",
-    } else normalize_space(base)
+    # Every relation label leaves this function in snake_case.  The previous
+    # allowlist only underscored a hand-maintained subset, so the same relation
+    # could enter the graph twice ("direct by" and "direct_by" were distinct
+    # predicates covering 9% of all fact edges).
+    return normalize_space(base).replace(" ", "_")
 
 
 def expand_conjunct_tokens(tokens):
@@ -2100,11 +2062,37 @@ def rank_edges(graph, context_text=None, focus_keyphrases=None):
 
 
 def graph_to_dict(graph):
-    """Chuyển đồ thị sang cấu trúc dict để serialize dễ dàng."""
+    """Chuyển đồ thị sang cấu trúc dict để serialize dễ dàng.
+
+    Topic membership edges are keyword-derived, carry no evidence, and are
+    skipped by every traversal that matters -- yet they made up 72.9% of the
+    serialized edge list.  They are emitted as a compact ``topic_index`` instead
+    so the edge list holds only edges a question can actually be built from.
+    """
+    from .pipeline_config import get_pipeline_config
+
+    inline_topics = bool(
+        (get_pipeline_config().get("graph", {}) or {}).get("topic_edges_in_main_list", False)
+    )
+
+    edges = []
+    topic_index = {}
+    for source, target, key, data in graph.edges(keys=True, data=True):
+        payload = {"source": source, "target": target, "key": key, **data}
+        if not inline_topics and data.get("edge_role") == "topic_membership":
+            topic_index.setdefault(target, []).append({
+                "entity": source,
+                "confidence": data.get("confidence"),
+                "score": data.get("score"),
+            })
+            continue
+        edges.append(payload)
+
     return {
         "schema": dict(graph.graph.get("schema", {}) or {}),
         "nodes": [{"id": node_id, **{key: value for key, value in data.items() if not str(key).startswith("_")}} for node_id, data in graph.nodes(data=True)],
-        "edges": [{"source": s, "target": t, "key": k, **d} for s, t, k, d in graph.edges(keys=True, data=True)] + list(graph.graph.get("literal_edges", [])),
+        "edges": edges + list(graph.graph.get("literal_edges", [])),
+        "topic_index": topic_index,
     }
 
 

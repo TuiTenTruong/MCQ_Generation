@@ -16,6 +16,8 @@ from .qa_graph_alignment import (
     graph_coverage_metrics,
     make_converged_graph_payload,
     make_oracle_graph_payload,
+    question_derived_relations_allowed,
+    relation_provenance_for,
     stable_id,
 )
 from .question_plan import (
@@ -716,12 +718,31 @@ def _accepts_resolved_concept_answer(alignment, relation_quality):
 
 
 def requested_training_difficulty(alignment, graph_difficulty):
+    """Pick the difficulty label the generator is conditioned on.
+
+    The graph-derived label wins by default.  Preferring the dataset sampling
+    heuristic produced labels uncorrelated with the supporting subgraph -- HARD
+    rows were 81.8% single-hop while EASY rows were 51.8% -- so the conditioning
+    signal taught the model nothing about structural difficulty.  Set
+    ``sft.difficulty_label_source: sampling`` to restore the old ordering.
+    """
+    from .pipeline_config import get_pipeline_config
+
+    preference = str(
+        (get_pipeline_config().get("sft", {}) or {}).get("difficulty_label_source", "graph")
+    ).strip().casefold()
+
     sampling_difficulty = _normalize_text(alignment.get("sampling_difficulty", "")).upper()
-    if sampling_difficulty in ALLOWED_DIFFICULTIES:
-        return sampling_difficulty, "sampling_difficulty"
     graph_difficulty = _normalize_text(graph_difficulty).upper()
-    if graph_difficulty in ALLOWED_DIFFICULTIES:
-        return graph_difficulty, "graph_heuristic"
+
+    ordered = (
+        [(sampling_difficulty, "sampling_difficulty"), (graph_difficulty, "graph_heuristic")]
+        if preference == "sampling"
+        else [(graph_difficulty, "graph_heuristic"), (sampling_difficulty, "sampling_difficulty")]
+    )
+    for value, source in ordered:
+        if value in ALLOWED_DIFFICULTIES:
+            return value, source
     return "EASY", "default"
 
 
@@ -788,6 +809,37 @@ def validate_generator_masking(alignment, generator_input):
     }
 
 
+def relation_provenance_gate_reasons(alignment):
+    """Reject SFT rows whose relation label leaks the gold question.
+
+    Two independent gates:
+
+    * ``question_derived_relation`` -- the relation was mined out of the gold
+      question, so it is a function of the training label rather than of the
+      graph.  Training on it teaches the generator to copy the relation back
+      into its output, which cannot transfer to inference where relations come
+      from the extractor.
+    * ``unregistered_relation`` -- the relation is not in the closed vocabulary,
+      so no downstream stage (WordNet/Wikidata distractors included) can key on
+      it reliably.
+    """
+    from .pipeline_config import canonical_relation, get_pipeline_config
+
+    reasons = []
+    provenance = _normalize_text(alignment.get("relation_provenance", "")).casefold()
+    if not provenance:
+        provenance = relation_provenance_for(alignment.get("relation_source", ""))
+    if provenance == "question_derived" and not question_derived_relations_allowed():
+        reasons.append("question_derived_relation")
+
+    sft_config = get_pipeline_config().get("sft", {}) or {}
+    if sft_config.get("require_registered_relation", False):
+        relation = _normalize_text(alignment.get("target_relation", ""))
+        if relation and not canonical_relation(relation)["mcq_enabled"]:
+            reasons.append("unregistered_relation")
+    return reasons
+
+
 def evaluate_sft_eligibility(
     alignment,
     plan_dict=None,
@@ -827,6 +879,8 @@ def evaluate_sft_eligibility(
         or "ambiguous_supporting_path" in failure_reasons
     ):
         reasons.append("ambiguous_supporting_path")
+
+    reasons.extend(relation_provenance_gate_reasons(alignment))
 
     relation_quality = infer_relation_quality(alignment)
     if relation_quality == "generic_fallback" and export_policy == "strict":
@@ -1212,6 +1266,12 @@ def build_sft_record(plan, alignment, generator_input, sft_export_policy="strict
             "difficulty_source": alignment.get("difficulty_source", ""),
             "graph_difficulty": alignment.get("graph_difficulty", ""),
             "relation_quality": alignment.get("relation_quality", ""),
+            "relation_source": alignment.get("relation_source", ""),
+            "relation_provenance": (
+                alignment.get("relation_provenance", "")
+                or relation_provenance_for(alignment.get("relation_source", ""))
+            ),
+            "canonical_relation": alignment.get("canonical_relation", ""),
             "difficulty_score": alignment.get("difficulty_score", 0.0),
             "difficulty_features": alignment.get("difficulty_features", {}),
             "masking_method": alignment.get("masking_method", ""),

@@ -1,0 +1,80 @@
+# TrainMCQ graph pipeline configuration.
+#
+# This file is the reason `config_version` is no longer "inline_fallback".
+# Previously the pipeline silently fell back to the inline defaults in
+# pipeline_config.py on every run (1545/1545 graphs), so none of the thresholds
+# below were ever version-controlled or reproducible.
+#
+# Package this directory alongside the code when running on Kaggle/Modal, and
+# assert `config_version != "inline_fallback"` at startup.
+
+version: trainmcq_graph_v1
+dataset_version: trainmcq_qa_graph_2026_07
+seed: 42
+
+graph:
+  node_min_score: 0.35
+  edge_min_score: 0.40
+  entity_link_threshold: 0.86
+  # Topic membership edges are keyword-derived and carry no evidence. They are
+  # kept out of the main edge list and exposed as graph["topic_index"].
+  topic_edges_in_main_list: false
+
+claim:
+  accepted_threshold: 0.35
+  uncertain_threshold: 0.25
+  unknown_relation_prior: 0.25
+
+alignment:
+  max_hops: 3
+  min_path_score: 0.50
+
+sft:
+  min_relation_specificity: 0.50
+  strict_graph_origins:
+    - raw_extractor_graph
+  # "graph" conditions the generator on structural difficulty computed from the
+  # supporting subgraph; "sampling" restores the dataset-heuristic label.
+  difficulty_label_source: graph
+  # Relations inferred from the gold question are recorded for diagnostics but
+  # never exported as SFT input features while this is false.
+  allow_question_derived_relations: false
+  # Only relations the registry marks mcq_enabled may become question targets.
+  require_registered_relation: true
+
+runtime:
+  strict_mode: false
+  allow_hashing_embedding_fallback: true
+  embedding_model: sentence-transformers/all-MiniLM-L6-v2
+
+qwen:
+  model_id: Qwen/Qwen2.5-3B-Instruct
+  adapter_path: null
+  runtime_profile: cuda_4bit
+  max_new_tokens: 256
+  question_generation:
+    do_sample: false
+    temperature: 0.2
+    top_p: 0.9
+  distractor_generation:
+    do_sample: false
+    temperature: 0.2
+    top_p: 0.9
+
+source_reliability:
+  family_priors:
+    dependency_rule: 0.82
+    surface_pattern: 0.86
+    openie_transformer: 0.78
+    event_srl: 0.80
+    discourse_relation: 0.72
+    literal_extractor: 0.88
+    coreference_resolver: 0.76
+    entity_detector: 0.78
+    keyword_extractor: 0.45
+    linker: 0.86
+    qa_oracle: 0.90
+    unknown: 0.45
+  smoothing:
+    alpha: 2.0
+    beta: 2.0

@@ -963,6 +963,15 @@ def _edge_candidate_for_answer(
             edge.get("relation_confidence", extractor_confidence),
             default=extractor_confidence,
         ),
+        # Carry relation provenance off the edge so the SFT gate can reject
+        # rows whose relation was mined out of the gold question.  An edge that
+        # came straight from the extractor has no such exposure.
+        "relation_source": edge.get("relation_source", "") or "extractor_edge",
+        "relation_provenance": (
+            edge.get("relation_provenance", "")
+            or relation_provenance_for(edge.get("relation_source", "") or "extractor_edge")
+        ),
+        "canonical_relation": edge.get("canonical_relation", ""),
         "relation_direction": relation_direction,
         "supporting_edge_ids": supporting_edge_ids,
         "supporting_path": supporting_path,
@@ -1996,6 +2005,76 @@ def _infer_oracle_answer_type(answer, question):
     return infer_answer_type(answer, question=question)["final_answer_type"]
 
 
+# Relation inference paths, classified by what they read.  A relation derived
+# from the gold question is a function of the training label: exporting it as an
+# input feature taught the generator to copy the relation back out.  In the 2k
+# shard the relation head appeared verbatim in the gold question for 83.8% of
+# oracle-repaired rows versus 0.0% of rows whose relation came from the graph.
+QUESTION_DERIVED_RELATION_SOURCES = {
+    "dynamic_question_predicate",
+    "dynamic_question_light_verb",
+    "dynamic_question_nominal_head",
+    "dynamic_question_slot",
+    "question_family_fallback",
+}
+EVIDENCE_DERIVED_RELATION_SOURCES = {
+    "dynamic_evidence_dependency",
+    "dynamic_evidence_nominal_head",
+}
+# Relations read straight off an extractor edge -- the safest provenance, since
+# nothing about the gold question participated in producing them.
+GRAPH_DERIVED_RELATION_SOURCES = {
+    "qa_selected_output_subgraph",
+    "qa_subgraph_convergence",
+    "raw_edge",
+    "graph_edge",
+    "extractor_edge",
+}
+
+
+def _canonical_relation_fields(relation):
+    """Resolve a relation against the closed registry for edges built here.
+
+    Edges created by the oracle/convergence repair never pass through
+    graph_assembly, so without this they reach the graph with no canonical id
+    and no mcq_enabled flag.
+    """
+    from .pipeline_config import canonical_relation
+
+    return canonical_relation(relation)
+
+
+def relation_provenance_for(source):
+    """Classify where a relation label came from."""
+    key = normalize_space(str(source or "")).casefold()
+    if key in QUESTION_DERIVED_RELATION_SOURCES:
+        return "question_derived"
+    if key in EVIDENCE_DERIVED_RELATION_SOURCES:
+        return "evidence_only"
+    if key in GRAPH_DERIVED_RELATION_SOURCES or key.startswith("graph"):
+        return "graph_edge"
+    return "unknown"
+
+
+def question_derived_relations_allowed():
+    """Whether relations mined from the gold question may be used.
+
+    Off by default.  ``TRAINMCQ_ALLOW_QUESTION_DERIVED_RELATIONS=1`` turns them
+    back on for diagnostic runs that measure how much alignment yield the gate
+    costs.
+    """
+    from .pipeline_config import get_pipeline_config
+
+    override = str(os.environ.get("TRAINMCQ_ALLOW_QUESTION_DERIVED_RELATIONS", "")).strip().casefold()
+    if override in {"1", "true", "yes", "on"}:
+        return True
+    if override in {"0", "false", "no", "off"}:
+        return False
+    return bool(
+        (get_pipeline_config().get("sft", {}) or {}).get("allow_question_derived_relations", False)
+    )
+
+
 def _oracle_relation_info_payload(relation, quality, confidence, source):
     specificity, level = relation_specificity(relation)
     return {
@@ -2005,6 +2084,7 @@ def _oracle_relation_info_payload(relation, quality, confidence, source):
         "relation_specificity": level,
         "relation_specificity_score": specificity,
         "relation_source": source,
+        "relation_provenance": relation_provenance_for(source),
     }
 
 
@@ -2512,7 +2592,10 @@ def _infer_dynamic_oracle_relation_info(question, evidence="", answer=""):
     answer_type = _infer_oracle_answer_type(answer, question)
     candidates = []
     candidates.extend(_evidence_relation_candidates(question, evidence, answer, family, answer_type))
-    candidates.extend(_question_relation_candidates(question, answer_type, family))
+    if question_derived_relations_allowed():
+        # Mining the relation out of the gold question makes the input feature a
+        # function of the label.  Kept behind a flag for diagnostic runs only.
+        candidates.extend(_question_relation_candidates(question, answer_type, family))
     if not candidates:
         return None
     scored = []
@@ -2556,9 +2639,10 @@ def _infer_oracle_relation_info(question, evidence="", answer=""):
     if dynamic_info:
         return dynamic_info
 
-    slot_info = _infer_question_slot_relation_info(question, evidence, answer)
-    if slot_info:
-        return slot_info
+    if question_derived_relations_allowed():
+        slot_info = _infer_question_slot_relation_info(question, evidence, answer)
+        if slot_info:
+            return slot_info
 
     if family == 'WHY' or re.search(r"\b(?:cause|caused|reason)\b", question_key):
         relation, quality, confidence = "caused_by", "semantic", 0.80
@@ -3192,6 +3276,10 @@ def _oracle_repair_for_alignment(alignment, nodes, context_text):
         "relation_specificity": relation_info["relation_specificity"],
         "relation_specificity_score": relation_info["relation_specificity_score"],
         "relation_source": relation_info["relation_source"],
+        "relation_provenance": relation_info.get(
+            "relation_provenance", relation_provenance_for(relation_info["relation_source"])
+        ),
+        **_canonical_relation_fields(relation),
         "eligible_for_sft": (
             relation_info["repair_quality"] in {"exact", "semantic"}
             and relation_info["relation_confidence"] >= 0.75
@@ -3435,6 +3523,9 @@ def align_qa_to_graph(qa, result_or_graph, context_id=""):
         "relation_confidence": best_edge.get("relation_confidence", 0.0),
         "relation_specificity": best_edge.get("relation_specificity", ""),
         "relation_specificity_score": best_edge.get("relation_specificity_score", 0.0),
+        "relation_source": best_edge.get("relation_source", ""),
+        "relation_provenance": best_edge.get("relation_provenance", ""),
+        "canonical_relation": best_edge.get("canonical_relation", ""),
         "relation_direction": best_edge.get("relation_direction", ""),
         "supporting_edge_ids": supporting_subgraph.get("supporting_edge_ids", []),
         "supporting_path": supporting_subgraph.get("supporting_path", []),
@@ -3554,9 +3645,16 @@ def make_oracle_graph_payload(raw_graph, alignments, context_text=""):
             "repair_policy": "qa_supervised_oracle_edge",
             "repair_quality": repair["edge"].get("repair_quality", ""),
             "relation_confidence": repair["edge"].get("relation_confidence", 0.0),
+            "relation_source": repair["edge"].get("relation_source", ""),
+            "relation_provenance": repair["edge"].get("relation_provenance", ""),
             "eligible_for_sft": repair["edge"].get("eligible_for_sft", False),
             "sft_exclusion_reasons": repair["edge"].get("sft_exclusion_reasons", []),
         })
+        # Carry provenance onto the alignment so the SFT gate can see it.
+        if repair["edge"].get("relation_provenance"):
+            alignment["relation_provenance"] = repair["edge"]["relation_provenance"]
+        if repair["edge"].get("relation_source"):
+            alignment.setdefault("relation_source", repair["edge"]["relation_source"])
     oracle_graph["qa_oracle_repairs"] = repairs
     oracle_graph["graph_origin"] = "oracle_graph_raw_plus_qa_supervision"
     oracle_graph["raw_node_count"] = len(raw_graph.get("nodes", []))
@@ -3702,6 +3800,13 @@ def _converged_edge_for_alignment(alignment, nodes, context_text):
             if relation_info and relation_info.get("repair_quality") in {"exact", "semantic"}
             else alignment.get("relation_source", "qa_selected_output_subgraph")
         ),
+        "relation_provenance": (
+            relation_info.get("relation_provenance")
+            if relation_info and relation_info.get("repair_quality") in {"exact", "semantic"}
+            else alignment.get("relation_provenance")
+            or relation_provenance_for(alignment.get("relation_source", "qa_selected_output_subgraph"))
+        ),
+        **_canonical_relation_fields(relation),
         "eligible_for_sft": relation_quality in {"exact", "semantic"},
         "sft_exclusion_reasons": [] if relation_quality in {"exact", "semantic"} else ["generic_oracle_relation"],
         "qa_id": qa_id,
