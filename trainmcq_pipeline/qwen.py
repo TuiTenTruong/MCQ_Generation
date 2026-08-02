@@ -10,10 +10,58 @@ from .pipeline_config import get_pipeline_config
 tokenizer = None
 qwen = None
 qwen_runtime_metadata = {}
+qwen_runtime_overrides = {}
+
+
+class QwenOutputError(ValueError):
+    """A structured-output failure with the raw model text for audit/repair."""
+
+    def __init__(self, message, raw_response=""):
+        super().__init__(message)
+        self.raw_response = str(raw_response or "")
 
 
 def _qwen_config():
-    return (get_pipeline_config().get("qwen", {}) or {})
+    config = dict(get_pipeline_config().get("qwen", {}) or {})
+    config.update(qwen_runtime_overrides)
+    return config
+
+
+def configure_qwen(
+    *,
+    model_id=None,
+    adapter_path=None,
+    runtime_profile=None,
+    allow_model_downloads=None,
+    max_new_tokens=None,
+    reset_loaded_model=True,
+):
+    """Apply explicit runtime overrides without mutating the committed YAML.
+
+    Dataset builders use this hook to point at a local base-model directory.
+    Resetting an already loaded model is intentional because mixing artifacts
+    from two model configurations in one run would make the manifest invalid.
+    """
+
+    global tokenizer, qwen, qwen_runtime_metadata, qwen_runtime_overrides
+    overrides = {}
+    if model_id is not None:
+        overrides["model_id"] = str(model_id)
+    if adapter_path is not None:
+        overrides["adapter_path"] = str(adapter_path) if adapter_path else None
+    if runtime_profile is not None:
+        overrides["runtime_profile"] = str(runtime_profile)
+    if allow_model_downloads is not None:
+        overrides["allow_model_downloads"] = bool(allow_model_downloads)
+    if max_new_tokens is not None:
+        overrides["max_new_tokens"] = int(max_new_tokens)
+    changed = overrides != qwen_runtime_overrides
+    qwen_runtime_overrides = overrides
+    if changed and reset_loaded_model:
+        tokenizer = None
+        qwen = None
+        qwen_runtime_metadata = {}
+    return dict(_qwen_config())
 
 
 def _model_device(model):
@@ -35,7 +83,10 @@ def load_qwen():
     model_id = str(config.get("model_id") or "Qwen/Qwen2.5-3B-Instruct")
     adapter_path = config.get("adapter_path")
     runtime_profile = str(config.get("runtime_profile") or "cuda_4bit").casefold()
-    allow_downloads = get_pipeline_config().get("runtime", {}).get("allow_model_downloads", False)
+    allow_downloads = config.get(
+        "allow_model_downloads",
+        get_pipeline_config().get("runtime", {}).get("allow_model_downloads", False),
+    )
 
     model_kwargs = {"local_files_only": not bool(allow_downloads)}
     quantization_config = None
@@ -127,16 +178,24 @@ def call_qwen(system_prompt, payload, max_new_tokens=None, required_keys=None, g
     tokenizer, qwen = load_qwen()
     import torch
 
+    user_content = (
+        str(payload)
+        if isinstance(payload, str)
+        else json.dumps(payload, ensure_ascii=False)
+    )
     messages = [
         {"role": "system", "content": system_prompt},
-        {"role": "user", "content": json.dumps(payload, ensure_ascii=False)},
+        {"role": "user", "content": user_content},
     ]
     prompt = tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
     inputs = tokenizer(prompt, return_tensors="pt").to(_model_device(qwen))
     with torch.inference_mode():
         generated = qwen.generate(**inputs, **_generation_kwargs(generation_profile, max_new_tokens=max_new_tokens))
     response = tokenizer.decode(generated[0][inputs.input_ids.shape[1]:], skip_special_tokens=True)
-    return validate_json_object(parse_json_object(response), required_keys=required_keys)
+    try:
+        return validate_json_object(parse_json_object(response), required_keys=required_keys)
+    except ValueError as error:
+        raise QwenOutputError(str(error), raw_response=response) from error
 
 
 def call_qwen_batch(system_prompt, payloads, max_new_tokens=None, required_keys=None, generation_profile="question_generation"):

@@ -33,6 +33,11 @@ def _emit(subject, predicate, obj, source, confidence, features=None, split=Fals
 BASIC_RULES = (
     (r"(?P<subj>[A-Z][^;:]{1,140}?)\s+(?:is|are|was|were)\s+completed\s+in\s+(?P<obj>(?:18|19|20)\d{2}|[A-Z][A-Za-z]+\s+(?:18|19|20)\d{2})", "completed_in", "spacy_surface_completed", .88),
     (r"(?P<subj>[A-Z][^;:]{1,140}?)\s+(?:is|are|was|were)\s+(?:designed|created)\s+by\s+(?P<obj>[A-Z][^.;:]{1,90})", "created_by", "spacy_surface_creator", .88),
+    (r"(?P<subj>[A-Z][^;:]{1,140}?)\s+(?:is|are|was|were)\s+(?:painted|drawn|illustrated)\s+by\s+(?P<obj>[A-Z][^.;:]{1,90}?)(?=\s+(?:in|on|at|during|for|with)\b|[,.;:]|$)", "created_by", "spacy_surface_visual_creator", .90),
+    (r"(?P<subj>[A-Z][^;:]{1,140}?)\s+(?:is|are|was|were)\s+(?:written|authored|penned)\s+by\s+(?P<obj>[A-Z][^.;:]{1,90}?)(?=\s+(?:in|on|at|during|for|with)\b|[,.;:]|$)", "written_by", "spacy_surface_writer", .90),
+    (r"(?P<subj>[A-Z][^;:]{1,140}?)\s+(?:is|are|was|were)\s+directed\s+by\s+(?P<obj>[A-Z][^.;:]{1,90}?)(?=\s+(?:in|on|at|during|for|with)\b|[,.;:]|$)", "directed_by", "spacy_surface_director", .90),
+    (r"(?P<subj>[A-Z][^;:]{1,140}?)\s+(?:is|are|was|were)\s+produced\s+by\s+(?P<obj>[A-Z][^.;:]{1,90}?)(?=\s+(?:in|on|at|during|for|with)\b|[,.;:]|$)", "produced_by", "spacy_surface_producer", .90),
+    (r"(?P<subj>[A-Z][^;:]{1,140}?)\s+(?:is|are|was|were)\s+composed\s+by\s+(?P<obj>[A-Z][^.;:]{1,90}?)(?=\s+(?:in|on|at|during|for|with)\b|[,.;:]|$)", "composed_by", "spacy_surface_composer", .90),
     (r"(?P<subj>[A-Z][^;:]{1,140}?)\s+(?:is|are|was|were)\s+(?:also\s+)?known\s+as\s+(?P<obj>[^.;:]{2,90})", "known_as", "spacy_surface_known_as", .86),
     (r"(?P<subj>[A-Z][^;:]{1,140}?)\s+(?:is|are|was|were)\s+(?:near|close\s+to|adjacent\s+to|in\s+proximity\s+to)\s+(?P<obj>[A-Z][^.;:]{1,90})", "proximity_to", "spacy_surface_proximity", .84),
     (r"(?P<subj>[A-Z][^;:]{1,140}?)\s+(?:is|are|was|were)\s+divided\s+between\s+(?P<obj>[^.;:]{2,140})", "divided_between", "spacy_surface_divided_between", .82),
@@ -118,6 +123,7 @@ PATTERNS = {
     "formed_in": r"(?P<org>(?:an?\s+)?[A-Z][^.;]{1,120}?\b(?:Front|Party|Group|Union|League|Movement|Committee))\s+formed\s+in\s+(?P<year>(?:1[5-9]|20)\d{2})\b",
     "approach_name": r"\bUnder\s+the\s+(?P<approach>[^,.;]{2,100}?)\s+approach,",
     "established_by_year": r"(?P<thing>The\s+[^.;]{1,120}?)\s+was\s+established\s+in\s+(?P<year>(?:1[5-9]|20)\d{2})\s+by\s+(?P<person>[^,.;]{2,120}?)(?=,\s+(?:a|an|the)\b|[.;]|$)",
+    "appositive_founded_by": r"(?P<thing>[A-Z][^,.;]{1,140}?),\s+founded\s+by\s+(?P<founder>[^,.;]{2,120}?)(?=,\s+(?:a|an|the|was|were|is|are)\b|[.;]|$)",
     "co_founder_with": r"co-founder\s+of\s+(?P<org>[A-Z][^.;]{1,80}?)\s+with\s+(?P<people>[^.;]{2,120}?)(?=[.;]|$)",
     "knighted_in": r"(?P<person>[A-Z][A-Za-z'\u2019-]*(?:\s+[A-Z][A-Za-z'\u2019-]*){0,3})\s+was\s+knighted\s+in\s+the\s+(?P<year>(?:1[5-9]|20)\d{2})\s+New\s+Year\s+Honours\b",
     "guest_starred_by": r"(?P<actor>(?:American\s+actor\s+)?[A-Z][A-Za-z'\u2019-]*(?:\s+[A-Z][A-Za-z'\u2019-]*){1,3})\s+guest\s+stars?\s+in\s+(?P<work>[^,.;]{2,120}?)(?=,\s+voicing\b|[.;]|$)",
@@ -131,6 +137,10 @@ PATTERNS = {
     "produced_by": r"(?P<work>(?:The|A|An)\s+[^.;]{1,120}?)\s+was\s+produced\s+by\s+(?P<producer>[^,.;]{2,120}?)(?=,\s+(?:and|a|an|the)\b|[.;]|$)",
     "produced_and_distributed_by": r"(?:[^.;]{0,120}?,\s*)?(?P<work>[A-Z][A-Za-z0-9'&\u2019-]*(?:\s+[A-Z][A-Za-z0-9'&\u2019-]*){0,5})\s+was\s+produced\s+and\s+distributed\s+by\s+(?P<producer>[^,.;]{2,120}?)(?=[.;]|$)",
     "work_by_band_released": r"(?P<work>[A-Z][A-Za-z0-9'&\u2019-]*(?:\s+[A-Z][A-Za-z0-9'&\u2019-]*){1,7})\s+is\s+an?\s+(?:EP|album|single)\s+by\s+the\s+(?:American\s+)?band\s+(?P<band>[A-Z][A-Za-z0-9'&\u2019-]*(?:\s+[A-Z][A-Za-z0-9'&\u2019-]*){1,5})\s+that\s+was\s+released\b",
+    "possessive_work_creator": r"(?P<work>[A-Z][A-Za-z0-9'&\u2019-]*(?:\s+[A-Z][A-Za-z0-9'&\u2019-]*){0,7})\s+(?:is|was)\s+(?P<creator>[A-Z][A-Za-z0-9'&\u2019.-]*(?:\s+[A-Z][A-Za-z0-9'&\u2019.-]*){0,5})['\u2019]s\s+(?:(?:first|second|third|fourth|debut|solo|studio|artist)\s+){0,5}(?:album|EP|single|book|novel|film|movie|play|song|work)\b",
+    "work_credit_by": r"(?P<work>[A-Z][A-Za-z0-9'&\u2019-]*(?:\s+[A-Z][A-Za-z0-9'&\u2019-]*){0,7})\s+(?:is|was)\s+(?:an?|the)?\s*[^.;]{0,100}?\b(?:book|novel|film|movie|album|single|song|play|graphic\s+novel|television\s+series|TV\s+series)\s+by\s+(?P<credits>[^.;]{2,180}?)(?=[.;]|$)",
+    "translated_title_parenthetical": r"(?P<title>[A-Z][A-Za-z0-9'&\u2019-]*(?:\s+[A-Z][A-Za-z0-9'&\u2019-]*){0,7})\s*\([^)]{0,120}?[\"\u201c](?P<label>[^\"\u201d]{2,100})[\"\u201d][^)]{0,120}?\)\s+(?:is|was)\s+(?:an?|the|first|second|third)\b",
+    "artist_executed_work": r"\b(?:the\s+)?(?:artist|painter|illustrator)\s+(?P<artist>[^.;,]{2,80}?)\s+executed\s+(?:a\s+set\s+of\s+|several\s+|the\s+)?(?P<work>portraits?[^.;]{2,120}?)(?=,\s+(?:including|which)\b|[.;]|$)",
     "released_in": r"(?P<work>(?:The|A|An)\s+[^.;]{1,120}?)\s+was\s+released\s+in\s+(?P<year>(?:1[5-9]|20)\d{2})\b",
     "headquartered_in": r"(?P<org>[A-Z][A-Za-z0-9&.'\u2019-]*(?:\s+[A-Z][A-Za-z0-9&.'\u2019-]*){0,5})\s+(?:is|was)\s+(?:based|headquartered)\s+in\s+(?P<place>[A-Z][A-Za-z'\u2019-]*(?:\s+[A-Z][A-Za-z'\u2019-]*){0,3})\b",
     "quoted_work_type": r"^[\"“”'](?P<title>[^\"“”']{2,100})[\"“”']\s+is\s+a\s+(?P<kind>song|film|movie|novel|book|album|single)\b",
@@ -199,6 +209,34 @@ def _proper_name_tail(text):
         _clean(text),
     )
     return _clean(names[-1]) if names else _clean(text)
+
+
+def _credit_person_names(text):
+    """Extract explicit credited people without inventing ungrounded names."""
+    text = _clean(re.sub(r"\([^)]*\)", " ", text))
+    names = []
+    role_pattern = (
+        r"\b(?:writer|artist|director|producer|composer|author|illustrator|"
+        r"animator|filmmaker|designer)\s+"
+        r"(?P<name>[A-Z][A-Za-z0-9&.'\u2019-]*(?:\s+[A-Z][A-Za-z0-9&.'\u2019-]*){0,4})"
+    )
+    for match in re.finditer(role_pattern, text):
+        name = _clean(match["name"])
+        if name:
+            names.append(name)
+    if not names:
+        for part in _split_names(text):
+            tail = _proper_name_tail(part)
+            if tail:
+                names.append(tail)
+    seen = set()
+    clean_names = []
+    for name in names:
+        key = name.casefold()
+        if key and key not in seen:
+            seen.add(key)
+            clean_names.append(name)
+    return clean_names
 
 
 def _strip_leading_discourse_marker(text):
@@ -512,6 +550,9 @@ def iter_surface_emissions(text, context=None):
                     _features("surface_pattern_established_by_year", .90, answer_type_hint="DATE_TIME", preserve_subject_span=True, preserve_object_span=True))
         yield _emit(match["thing"], "founded_by", match["person"], "spacy_surface_established_by_year", .90,
                     _features("surface_pattern_established_by_year", .94, answer_type_hint="PERSON", preserve_subject_span=True, preserve_object_span=True))
+    for match in _matches("appositive_founded_by", text):
+        yield _emit(match["thing"], "founded_by", match["founder"], "spacy_surface_appositive_founded_by", .90,
+                    _features("surface_pattern_appositive_founded_by", .94, answer_type_hint="PERSON", preserve_subject_span=True, preserve_object_span=True))
     for match in _matches("co_founder_with", text):
         for person in _split_names(match["people"]):
             yield _emit(match["org"], "co_founded_with", person, "spacy_surface_co_founder_with", .88,
@@ -559,6 +600,19 @@ def iter_surface_emissions(text, context=None):
     for match in _matches("work_by_band_released", text):
         yield _emit(match["work"], "created_by", match["band"], "spacy_surface_work_by_band", .88,
                     _features("surface_pattern_work_by_band", .92, answer_type_hint="ORGANIZATION", preserve_subject_span=True, preserve_object_span=True))
+    for match in _matches("possessive_work_creator", text):
+        yield _emit(match["work"], "created_by", match["creator"], "spacy_surface_possessive_work_creator", .91,
+                    _features("surface_pattern_possessive_work_creator", .95, answer_type_hint="PERSON", preserve_subject_span=True, preserve_object_span=True))
+    for match in _matches("work_credit_by", text):
+        for person in _credit_person_names(match["credits"]):
+            yield _emit(match["work"], "created_by", person, "spacy_surface_work_credit_by", .90,
+                        _features("surface_pattern_work_credit_by", .94, answer_type_hint="PERSON", preserve_subject_span=True, preserve_object_span=True))
+    for match in _matches("translated_title_parenthetical", text):
+        yield _emit(match["title"], "alias_of", match["label"], "spacy_surface_translated_title", .90,
+                    _features("surface_pattern_translated_title", .94, preserve_subject_span=True, preserve_object_span=True))
+    for match in _matches("artist_executed_work", text):
+        yield _emit(match["work"], "created_by", match["artist"], "spacy_surface_artist_executed_work", .91,
+                    _features("surface_pattern_artist_executed_work", .95, answer_type_hint="PERSON", preserve_subject_span=True, preserve_object_span=True))
     for match in _matches("released_in", text):
         yield _emit(match["work"], "released_in", match["year"], "spacy_surface_released_in", .88,
                     _features("surface_pattern_released_in", .92, answer_type_hint="DATE_TIME", preserve_subject_span=True, preserve_object_span=True))

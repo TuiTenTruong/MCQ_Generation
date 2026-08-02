@@ -13,29 +13,9 @@ from .graph_builder import (
 )
 from .qwen import call_qwen
 from .text_utils import PHRASE_STRIP_CHARS, is_title_like_name
+from .question_plan import QUESTION_GENERATION_SYSTEM_PROMPT
 
-QUESTION_SYSTEM_PROMPT = """
-Create exactly one factual question from the supplied knowledge-graph edge.
-The exact correct answer is provided as target_answer. Do not choose another answer.
-The target_answer must directly answer the generated question, but it is STRICTLY FORBIDDEN to appear in the question text.
-Even partial content words of the target_answer must not be used in the question. For example, if target_answer is 'St Mary's Hospital', do not use 'Hospital' or 'St Mary' in the question.
-Use only the edge and evidence. Do not change target_answer or target_answer_type.
-Preserve the supplied predicate exactly in meaning. Never replace designed_by/created_by/known_as with commissioned, associated, subject, or another unsupported relation.
-Use the required_question_style / required_wh_word when supplied:
-- PERSON -> WHO or WHICH PERSON
-- LOCATION/BODY_OF_WATER/FACILITY -> WHERE or WHICH place/facility/body of water
-- DATE_TIME -> WHEN, WHICH year/date/period, or HOW OFTEN for publication frequency
-- NUMBER -> HOW MANY/HOW MUCH only when the answer is numeric
-- CONCEPT/ORG/GROUP -> WHAT/WHICH with a natural noun, never the word 'concept'
-Never expose technical labels such as ORG, GPE, LOC, FAC, NORP, DATE, CARDINAL, or CONCEPT in the question text.
-Return JSON only with this schema:
-{
-  "question": "...",
-  "anchor": "copy target_answer exactly",
-  "anchor_ner": "copy target_answer_type exactly",
-  "domain": "specific topic such as computer science"
-}
-"""
+QUESTION_SYSTEM_PROMPT = QUESTION_GENERATION_SYSTEM_PROMPT
 
 TECHNICAL_LABEL_WORDS = {"ORG", "GPE", "LOC", "FAC", "NORP", "DATE", "TIME", "CARDINAL", "CONCEPT", "PERSON"}
 FUNCTION_WORDS = {"the", "a", "an", "of", "to", "in", "on", "for", "and", "or", "with", "by", "from", "as"}
@@ -85,6 +65,18 @@ def infer_fine_answer_type(answer, coarse_type="CONCEPT", question="", evidence=
     qkey = normalize_space(question).casefold()
     coarse_type = normalize_spacy_entity_label(answer, coarse_type)
 
+    # Graph plans use canonical schema labels while spaCy uses shorter labels.
+    # Preserve both vocabularies here; otherwise LOCATION/ORGANIZATION silently
+    # fall through to CONCEPT during the post-stem distractor stage.
+    coarse_type = {
+        "LOCATION": "LOC",
+        "ORGANIZATION": "ORG",
+        "FACILITY": "FAC",
+        "GROUP": "NORP",
+        "DATETIME": "DATE_TIME",
+        "NUMBER": "CARDINAL",
+    }.get(str(coarse_type or "").upper(), coarse_type)
+
     if is_scientific_unit_like(answer):
         return "CONCEPT"
     if coarse_type in {"DATE", "TIME", "DATE_TIME"} and FREQUENCY_LITERAL_PATTERN.search(key):
@@ -121,7 +113,7 @@ def infer_fine_answer_type(answer, coarse_type="CONCEPT", question="", evidence=
 
     if re.search(r"\b(ocean|sea|river|lake|gulf|bay|strait|canal)\b", key):
         return "BODY_OF_WATER"
-    if re.search(r"\b(prize|award|medal|honor|fellowship)\b", key):
+    if re.search(r"\b(prizes?|awards?|medals?|honou?rs?|fellowships?)\b", key):
         return "AWARD"
     if re.search(r"\b(gothic|romanesque|baroque|renaissance|modernist|neoclassical|architecture|style|art deco)\b", key):
         return "ARCHITECTURAL_STYLE"
@@ -179,17 +171,17 @@ def expected_answer_type_from_question(question):
     question_key = normalize_space(question).casefold()
     first_word = question_key.split()[0] if question_key else ""
 
-    if first_word == "who" or re.search(r"\bwhich\s+(person|individual|scientist|philosopher|author|writer|mathematician|physicist|leader|artist|composer|politician)\b", question_key):
+    if first_word == "who" or re.search(r"\bwhich\s+(person|individual|actor|actress|director|scientist|philosopher|author|writer|mathematician|physicist|leader|artist|composer|politician)\b", question_key):
         return "PERSON"
-    if re.search(r"\bwhich\s+(body of water|ocean|sea|river|lake)\b", question_key):
+    if re.search(r"\b(?:what|which)\s+(body of water|ocean|sea|river|lake)\b", question_key):
         return "BODY_OF_WATER"
-    if first_word == "where" or re.search(r"\bwhich\s+(city|country|place|location|region|continent|geographical place)\b", question_key):
+    if first_word == "where" or re.search(r"\b(?:what|which)\s+(city|country|place|location|region|continent|geographical place)\b", question_key):
         return "LOCATION"
-    if first_word == "when" or re.search(r"\bwhich\s+(year|date|period|century|month)\b", question_key):
+    if first_word == "when" or re.search(r"\b(?:what|which)\s+(year|date|period|century|month)\b", question_key):
         return "DATE_TIME"
     if re.search(r"\bhow\s+often\b|\bhow\s+frequently\b", question_key):
         return "DATE_TIME"
-    if re.search(r"\bwhich\s+(award|prize|medal|honou?r)\b", question_key):
+    if re.search(r"\b(?:what|which)\s+(award|prize|medal|honou?r)\b", question_key):
         return "AWARD"
     if re.search(r"\bwhich\s+(publication|newspaper|paper|magazine|journal|yearbook|outlet)\b", question_key):
         if "newspaper" in question_key or re.search(r"\bpaper\b", question_key):
@@ -205,11 +197,11 @@ def expected_answer_type_from_question(question):
         return "ARCHITECTURAL_STYLE"
     if re.search(r"\bwhich\s+(religion|faith)\b", question_key):
         return "RELIGION"
-    if re.search(r"\bwhich\s+(hospital|building|facility|landmark|room|hall|bridge)\b", question_key):
+    if re.search(r"\b(?:what|which)\s+(hospital|building|facility|landmark|room|hall|bridge)\b", question_key):
         return "FACILITY"
     if re.search(r"\bwhich\s+(group|people|kingdom|empire|dynasty|army|community|nation)\b", question_key):
         return "GROUP"
-    if re.search(r"\bwhich\s+(organization|organisation|company|institution|university|agency|network|studio)\b", question_key):
+    if re.search(r"\b(?:what|which)\s+(organization|organisation|company|institution|university|agency|network|studio|band|label|publisher)\b", question_key):
         return "ORG"
     if re.search(r"\bwhich\s+(concept|evolutionary concept|type|object|action|condition|reason|media format|control|register|process|system|field)\b", question_key):
         return "CONCEPT"
@@ -356,6 +348,14 @@ def answer_side_score(answer, answer_type, context, context_type, predicate, evi
 
 
 def choose_answer_side(edge):
+    locked_answer = normalize_space(edge.get("locked_answer", ""))
+    if locked_answer:
+        return (
+            locked_answer,
+            normalize_space(edge.get("locked_answer_type", ""))
+            or edge.get("object_type", "CONCEPT"),
+            list(edge.get("locked_answer_aliases", []) or []),
+        )
     """Chọn phía của cạnh làm đáp án dựa trên chấm điểm và tính khả dụng."""
     subject = edge["subject"]
     object_value = edge["object"]
@@ -480,6 +480,26 @@ def repair_instruction_for_error(reason, question_data):
         question_data.get("anchor_fine_type"),
     )
     reason_key = normalize_space(reason).casefold()
+    if "hard_intermediate_leakage" in reason_key:
+        return (
+            base
+            + " Do not name the bridge entity. Describe it through the first relation "
+            "from the explicit anchor so both hops are required."
+        )
+    if "relations_missing_from_question" in reason_key:
+        return (
+            base
+            + " Express every relation listed in REASONING_RELATIONS in natural language; "
+            "do not collapse the chain into one hop."
+        )
+    if (
+        "domain_placeholder" in reason_key
+        or "domain_missing" in reason_key
+        or "domain_hint_mismatch" in reason_key
+    ):
+        return base + " Copy DOMAIN_HINT exactly into the domain field."
+    if "anchor_missing_from_question" in reason_key:
+        return base + " Include the supplied ANCHOR phrase verbatim in the question."
     if "ro ri" in reason_key or "leak" in reason_key or "token" in reason_key:
         return base + " Rewrite the question so no content word from target_answer appears in the question."
     if "yeu cau" in reason_key or "who" in reason_key or "where" in reason_key or "when" in reason_key:
@@ -513,7 +533,11 @@ def validate_question_answer(question_data):
             return False, "Anchor khong canh dung voi evidence."
     if is_weak_answer_span(anchor, fine_type):
         return False, "Anchor qua mo ho hoac la cum khong tu nhien."
-    if anchor.casefold() in question.casefold() or answer_lexical_leakage(question, anchor):
+    predicate_key = normalize_space(question_data.get("predicate", "")).casefold().replace(" ", "_")
+    alias_name_query = predicate_key in {"alias_of", "known_as", "has_name"}
+    if anchor.casefold() in question.casefold() or (
+        answer_lexical_leakage(question, anchor) and not alias_name_query
+    ):
         return False, "Cau hoi ro ri truc tiep token cua anchor."
 
     first_word = question.split()[0].casefold()
@@ -524,7 +548,26 @@ def validate_question_answer(question_data):
     if re.search(r"\b(how many|how much|how long)\b", question_key):
         if fine_type not in {"NUMBER", "DATE_TIME"}:
             return False, "Cau hoi dinh luong khong phu hop voi kieu anchor."
-    if fine_type == "PERSON" and first_word != "who" and expected_type != "PERSON":
+    if (
+        fine_type in {"LOCATION", "BODY_OF_WATER", "FACILITY"}
+        and expected_type not in {"LOCATION", "BODY_OF_WATER", "FACILITY"}
+        and not alias_name_query
+    ):
+        return False, "Anchor dia diem yeu cau WHERE hoac WHAT/WHICH PLACE."
+    if fine_type == "DATE_TIME" and expected_type != "DATE_TIME":
+        return False, "Anchor DATE/TIME yeu cau WHEN hoac WHAT/WHICH DATE."
+    if fine_type == "ORG" and expected_type != "ORG" and not alias_name_query:
+        return False, "Anchor ORG yeu cau WHAT/WHICH ORGANIZATION."
+    person_name_question = (
+        predicate_key in {"alias_of", "known_as", "has_name"}
+        and bool(re.search(r"\b(?:name|known\s+as|called|alias)\b", question_key))
+    )
+    if (
+        fine_type == "PERSON"
+        and first_word != "who"
+        and expected_type != "PERSON"
+        and not person_name_question
+    ):
         return False, "Anchor PERSON yeu cau cau hoi WHO hoac WHICH PERSON."
     if first_word == "who" and fine_type != "PERSON":
         return False, "WHO yeu cau anchor PERSON."
@@ -671,6 +714,11 @@ def template_question_candidates(edge, target_answer, target_type, target_fine_t
 
 
 def generate_template_question(edge, target_answer, target_type, target_aliases, target_fine_type, last_reason):
+    if edge.get("planning_strategy") == "verified_two_hop_chain":
+        raise ValueError(
+            "A verified multi-hop item requires the plan-conditioned question generator; "
+            f"template fallback cannot preserve the full reasoning path ({last_reason})."
+        )
     """Chọn câu hỏi mẫu đầu tiên vượt qua validation sau khi Qwen thất bại."""
     for question in template_question_candidates(edge, target_answer, target_type, target_fine_type):
         result = {
@@ -695,12 +743,151 @@ def generate_template_question(edge, target_answer, target_type, target_aliases,
     raise ValueError(f"Question-anchor kh?ng h?p l? sau Qwen repair v? template fallback: {last_reason}")
 
 
+def _runtime_alignment_from_edge(edge, target_answer, target_type, target_aliases):
+    from .provenance import provenance_fields
+
+    subject = normalize_space(edge.get("subject", ""))
+    obj = normalize_space(edge.get("object", ""))
+    answer_is_subject = canonical_phrase(target_answer) == canonical_phrase(subject)
+    if answer_is_subject:
+        answer_node_id = edge.get("source", "") or f"runtime:{canonical_phrase(subject)}"
+        anchor_node_id = edge.get("target", "") or f"runtime:{canonical_phrase(obj)}"
+        anchor_text = obj
+        anchor_type = edge.get("object_type", "CONCEPT")
+        relation_direction = "answer_is_subject"
+    else:
+        answer_node_id = edge.get("locked_answer_node_id", edge.get("target", "")) or f"runtime:{canonical_phrase(obj)}"
+        anchor_node_id = edge.get("locked_anchor_node_id", edge.get("source", "")) or f"runtime:{canonical_phrase(subject)}"
+        anchor_text = normalize_space(edge.get("locked_anchor", "")) or subject
+        anchor_type = edge.get("subject_type", "CONCEPT")
+        relation_direction = "answer_is_object"
+
+    evidence_values = edge.get("supporting_evidence_sentences", []) or edge.get("evidence_list", []) or []
+    if not isinstance(evidence_values, (list, tuple)):
+        evidence_values = [evidence_values]
+    evidence_values = list(dict.fromkeys(
+        normalize_space(value) for value in evidence_values if normalize_space(value)
+    ))
+    if not evidence_values and normalize_space(edge.get("evidence", "")):
+        evidence_values = [normalize_space(edge.get("evidence", ""))]
+    answer_evidence = next(
+        (value for value in evidence_values if canonical_phrase(target_answer) in canonical_phrase(value)),
+        normalize_space(edge.get("evidence", "")),
+    )
+    paths = edge.get("supporting_path", []) or [[subject, edge.get("predicate", ""), obj]]
+    supporting_edge_ids = edge.get("supporting_edge_ids", []) or [
+        edge.get("id", edge.get("claim_id", "runtime_edge"))
+    ]
+    provenance = provenance_fields(edge)
+    compositional_query = edge.get("planning_strategy") == "verified_two_hop_chain"
+    reasoning_relations = list(edge.get("reasoning_relation_sequence", []) or [])
+    return {
+        "id": edge.get("id", edge.get("claim_id", "runtime_question")),
+        "question": "",
+        "target_question": "",
+        "answer": target_answer,
+        "answer_node_id": answer_node_id,
+        "answer_node_name": target_answer,
+        "answer_type": target_type,
+        "answer_aliases": target_aliases,
+        "anchor_node_id": anchor_node_id,
+        "anchor_text": anchor_text,
+        "anchor_type": anchor_type,
+        "target_relation": (
+            "composed_path"
+            if compositional_query
+            else edge.get("canonical_relation", edge.get("predicate", ""))
+        ),
+        "canonical_relation": (
+            "composed_path"
+            if compositional_query
+            else edge.get("canonical_relation", edge.get("predicate", ""))
+        ),
+        "compositional_query": compositional_query,
+        "reasoning_relations": reasoning_relations,
+        "relation_source": "graph_path_composition" if compositional_query else "extractor_edge",
+        "relation_provenance": "evidence_only" if compositional_query else "raw_extractor",
+        "relation_direction": relation_direction,
+        "supporting_edge_ids": list(supporting_edge_ids),
+        "supporting_path": list(paths),
+        "supporting_evidence_sentences": evidence_values,
+        "supporting_subgraph_connected": bool(edge.get("supporting_subgraph_connected", True)),
+        "supporting_evidence_complete": bool(edge.get("supporting_evidence_complete", evidence_values)),
+        "supporting_evidence_ids": provenance.get("evidence_ids", []),
+        "supporting_document_ids": provenance.get("document_ids", []),
+        "supporting_document_titles": provenance.get("document_titles", []),
+        "supporting_evidence_records": provenance.get("evidence_records", []),
+        "supporting_document_count": len(provenance.get("document_ids", [])),
+        "supporting_provenance_complete": bool(
+            provenance.get("evidence_ids") and provenance.get("document_ids")
+        ),
+        "evidence_sentence": answer_evidence,
+        "context_title": normalize_space(edge.get("context_title", "")),
+        "dataset_source": edge.get("dataset_source", "runtime"),
+        "source": edge.get("dataset_source", "runtime"),
+        "hotpotqa_level": "hard" if edge.get("require_multidocument_hard") else "",
+        "graph_origin": "raw_extractor_graph",
+        "status": "aligned",
+    }
+
+
+def _model_payload(payload):
+    """Remove the canonical answer before invoking the question model."""
+
+    prompt = str(payload.get("generator_prompt", "") or "").strip()
+    if "validation_error" not in payload:
+        return prompt
+    previous_raw = payload.get("previous_attempt", {}) or {}
+    previous = {
+        key: previous_raw.get(key, "")
+        for key in ("question", "domain")
+        if previous_raw.get(key)
+    }
+    if not previous and previous_raw.get("raw_output"):
+        previous = {"raw_output": str(previous_raw["raw_output"])[:500]}
+    return "\n".join([
+        prompt,
+        "",
+        "<REPAIR>",
+        f"Previous output: {json.dumps(previous, ensure_ascii=False)}",
+        f"Validation error: {payload.get('validation_error', '')}",
+        f"Instruction: {payload.get('repair_instruction', '')}",
+        "Return corrected JSON only.",
+    ])
+
+
 def build_question_prompt(edge):
-    """Build the structured prompt payload for one graph edge."""
+    """Build one runtime payload using the same masked contract as SFT."""
     target_answer, target_type, target_aliases = choose_answer_side(edge)
     target_type = refine_answer_type(target_answer, target_type, edge["evidence"])
     target_fine_type = infer_fine_answer_type(target_answer, target_type, evidence=edge["evidence"])
     required_style = required_question_style_for_answer(target_answer, target_type, target_fine_type)
+    from .question_plan import (
+        build_question_plan,
+        generator_input_from_plan,
+        serialize_generator_prompt,
+    )
+
+    alignment = _runtime_alignment_from_edge(
+        edge,
+        target_answer,
+        target_type,
+        target_aliases,
+    )
+    plan = build_question_plan(
+        alignment,
+        requested_difficulty=edge.get("requested_difficulty", "EASY"),
+    )
+    generator_input = generator_input_from_plan(plan, alignment)
+    if not plan.plan_valid:
+        raise ValueError(
+            "QuestionPlan invalid: " + ", ".join(plan.rejection_reasons or ["unknown"])
+        )
+    if not generator_input.get("masking_valid"):
+        raise ValueError(
+            "Runtime question masking invalid: "
+            + ", ".join(generator_input.get("masking_reasons", []) or ["unknown"])
+        )
     return {
         **edge,
         "target_answer": target_answer,
@@ -708,6 +895,9 @@ def build_question_prompt(edge):
         "target_fine_answer_type": target_fine_type,
         "target_aliases": target_aliases,
         "required_question_style": required_style,
+        "question_plan": plan.to_dict(),
+        "generator_input": generator_input,
+        "generator_prompt": serialize_generator_prompt(generator_input),
     }
 
 
@@ -728,6 +918,14 @@ def _hydrate_question_result(result, edge, payload, source):
     hydrated["edge_score"] = edge["score"]
     hydrated["expected_answer_type"] = expected_answer_type_from_question(hydrated.get("question", ""))
     hydrated["question_source"] = source
+    hydrated["question_plan"] = dict(payload.get("question_plan", {}) or {})
+    hydrated["generator_contract"] = "masked_question_plan_v3"
+    hydrated["compositional_query"] = bool(
+        (payload.get("question_plan", {}) or {}).get("compositional_query")
+    )
+    hydrated["reasoning_relations"] = list(
+        (payload.get("question_plan", {}) or {}).get("reasoning_relations", []) or []
+    )
     hydrated["predicate"] = edge.get("predicate", "")
     hydrated["subject"] = edge.get("subject", "")
     hydrated["object"] = edge.get("object", "")
@@ -736,7 +934,13 @@ def _hydrate_question_result(result, edge, payload, source):
     return hydrated
 
 
-def generate_question_candidates(edge, max_candidates=5, max_attempts=4):
+def generate_question_candidates(
+    edge,
+    max_candidates=5,
+    max_attempts=4,
+    candidate_validator=None,
+    include_generation_errors=False,
+):
     """Generate and validate multiple candidate questions for an edge."""
     payload = build_question_prompt(edge)
     candidates = []
@@ -745,23 +949,54 @@ def generate_question_candidates(edge, max_candidates=5, max_attempts=4):
         try:
             result = call_qwen(
                 QUESTION_SYSTEM_PROMPT,
-                payload,
-                required_keys=("question", "anchor", "anchor_ner", "domain"),
+                _model_payload(payload),
+                required_keys=("question", "domain"),
             )
         except Exception as error:
             last_reason = str(error)
+            raw_output = str(getattr(error, "raw_response", "") or "")
+            if attempt + 1 < max_attempts:
+                payload["previous_attempt"] = {"raw_output": raw_output[:500]}
+                payload["validation_error"] = f"invalid_json_output:{last_reason}"
+                payload["repair_instruction"] = (
+                    "Return exactly one complete JSON object with string keys question and domain. "
+                    "Do not add prose, Markdown, options, or an answer."
+                )
+                payload["attempt_number"] = attempt + 2
+                continue
+            if include_generation_errors:
+                candidates.append({
+                    "question": "",
+                    "domain": "",
+                    "question_source": "qwen_error",
+                    "validation_passed": False,
+                    "validation_reason": f"generation_error:{type(error).__name__}:{error}",
+                    "generation_error": f"{type(error).__name__}:{error}",
+                    "generation_raw_output": raw_output[:1000],
+                })
             break
-        if result.get("anchor", "").casefold() != payload["target_answer"].casefold():
-            last_reason = "Qwen did not preserve target_answer exactly."
-        else:
-            hydrated = _hydrate_question_result(result, edge, payload, "qwen")
-            is_valid, reason = validate_question_answer(hydrated)
-            hydrated["validation_passed"] = bool(is_valid)
-            hydrated["validation_reason"] = reason
-            candidates.append(hydrated)
-            if len(candidates) >= max_candidates:
-                break
-            last_reason = reason
+        hydrated = _hydrate_question_result(result, edge, payload, "qwen")
+        is_valid, reason = validate_question_answer(hydrated)
+        if is_valid and candidate_validator is not None:
+            external = candidate_validator(hydrated)
+            hydrated["candidate_validation"] = external
+            if isinstance(external, dict):
+                is_valid = bool(external.get("valid"))
+                reason = ";".join(external.get("reasons", []) or []) or "candidate_validator_failed"
+            elif isinstance(external, (list, tuple)) and len(external) >= 2:
+                is_valid = bool(external[0])
+                reason = str(external[1] or "candidate_validator_failed")
+            else:
+                is_valid = bool(external)
+                reason = "ok" if is_valid else "candidate_validator_failed"
+        hydrated["validation_passed"] = bool(is_valid)
+        hydrated["validation_reason"] = reason
+        candidates.append(hydrated)
+        if is_valid:
+            break
+        if len(candidates) >= max_candidates:
+            break
+        last_reason = reason
         payload["previous_attempt"] = result
         payload["validation_error"] = last_reason
         payload["repair_instruction"] = repair_instruction_for_error(last_reason, {
@@ -771,12 +1006,17 @@ def generate_question_candidates(edge, max_candidates=5, max_attempts=4):
         })
         payload["attempt_number"] = attempt + 2
 
-    for question in template_question_candidates(
-        edge,
-        payload["target_answer"],
-        payload["target_answer_type"],
-        payload["target_fine_answer_type"],
-    ):
+    template_candidates = (
+        []
+        if edge.get("planning_strategy") == "verified_two_hop_chain"
+        else template_question_candidates(
+            edge,
+            payload["target_answer"],
+            payload["target_answer_type"],
+            payload["target_fine_answer_type"],
+        )
+    )
+    for question in template_candidates:
         if len(candidates) >= max_candidates:
             break
         candidate = _hydrate_question_result(
@@ -786,6 +1026,18 @@ def generate_question_candidates(edge, max_candidates=5, max_attempts=4):
             "template_fallback",
         )
         is_valid, reason = validate_question_answer(candidate)
+        if is_valid and candidate_validator is not None:
+            external = candidate_validator(candidate)
+            candidate["candidate_validation"] = external
+            if isinstance(external, dict):
+                is_valid = bool(external.get("valid"))
+                reason = ";".join(external.get("reasons", []) or []) or "candidate_validator_failed"
+            elif isinstance(external, (list, tuple)) and len(external) >= 2:
+                is_valid = bool(external[0])
+                reason = str(external[1] or "candidate_validator_failed")
+            else:
+                is_valid = bool(external)
+                reason = "ok" if is_valid else "candidate_validator_failed"
         candidate["validation_passed"] = bool(is_valid)
         candidate["validation_reason"] = reason
         candidates.append(candidate)
@@ -818,30 +1070,14 @@ def generate_question(edge, max_attempts=4):
     for attempt in range(max_attempts):
         result = call_qwen(
             QUESTION_SYSTEM_PROMPT,
-            payload,
-            required_keys=("question", "anchor", "anchor_ner", "domain"),
+            _model_payload(payload),
+            required_keys=("question", "domain"),
         )
-        if result.get("anchor", "").casefold() != target_answer.casefold():
-            last_reason = "Qwen did not preserve target_answer exactly."
-        else:
-            result["anchor"] = target_answer
-            result["anchor_ner"] = target_type
-            result["anchor_fine_type"] = infer_fine_answer_type(target_answer, target_type, result.get("question", ""), edge["evidence"])
-            result["anchor_aliases"] = target_aliases
-            result["evidence"] = edge["evidence"]
-            result["edge_score"] = edge["score"]
-            result["expected_answer_type"] = expected_answer_type_from_question(result["question"])
-            result["question_source"] = "qwen"
-            result["predicate"] = edge.get("predicate", "")
-            result["subject"] = edge.get("subject", "")
-            result["object"] = edge.get("object", "")
-            if not result.get("domain") or result["domain"].casefold() == "short topic label":
-                result["domain"] = canonical_phrase(edge["object"])
-
-            is_valid, reason = validate_question_answer(result)
-            if is_valid:
-                return result
-            last_reason = reason
+        result = _hydrate_question_result(result, edge, payload, "qwen")
+        is_valid, reason = validate_question_answer(result)
+        if is_valid:
+            return result
+        last_reason = reason
 
         payload["previous_attempt"] = result
         payload["validation_error"] = last_reason

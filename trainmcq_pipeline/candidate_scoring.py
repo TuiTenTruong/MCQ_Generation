@@ -57,7 +57,7 @@ def _predicate_grounding_score(candidate):
     predicate = gb.normalize_space(candidate.predicate_text).casefold()
     if candidate.features.get("predicate_grounded"):
         return 1.0
-    predicate_doc = gb.nlp(predicate.replace("_", " "))
+    predicate_doc = gb.cached_nlp(predicate.replace("_", " "))
     content = [
         token
         for token in predicate_doc
@@ -81,7 +81,7 @@ def _argument_completeness(candidate):
     scores = []
     for value in values:
         text = gb.normalize_space(value)
-        doc = gb.nlp(text)
+        doc = gb.cached_nlp(text)
         content = gb.content_tokens(doc)
         if not text or not content:
             scores.append(0.0)
@@ -111,7 +111,7 @@ def _argument_specificity(candidate):
     ]
     scores = []
     for value in values:
-        doc = gb.nlp(gb.normalize_space(value))
+        doc = gb.cached_nlp(gb.normalize_space(value))
         content = gb.content_tokens(doc)
         noun_heads = [token for token in content if token.pos_ in {"NOUN", "PROPN"}]
         if noun_heads:

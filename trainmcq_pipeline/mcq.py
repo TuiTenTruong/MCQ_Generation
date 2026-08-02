@@ -17,6 +17,10 @@ from .distractor_generator import (
     token_overlap_ratio,
 )
 from .semantic_validation import relation_evidence_support, question_relation_supported
+from .item_planner import plan_graph_items
+from .mcq_validator import validate_distractor_candidate, validate_mcq_against_graph
+from .difficulty_labeling import calibrate_mcq_difficulty
+from .qa_graph_alignment import relation_compatible_with_question
 
 BAD_EDGE_OBJECTS = {
     "bias liberal newspaper", "observer independent", "independent publication does",
@@ -76,6 +80,15 @@ def is_bad_anchor_text(text):
 
 
 def validate_edge_for_question(edge):
+    if edge.get("planning_strategy") == "verified_two_hop_chain":
+        supporting_edges = edge.get("supporting_edge_payloads", []) or []
+        if len(supporting_edges) < 2:
+            return False, "hard_supporting_edges_missing"
+        for supporting_edge in supporting_edges:
+            valid, reason = validate_edge_for_question(supporting_edge)
+            if not valid:
+                return False, f"hard_support_edge_invalid:{reason}"
+        return True, ""
     subject = normalize_space(edge.get("subject", "")).casefold()
     predicate = normalize_space(edge.get("predicate", "")).casefold()
     obj = normalize_space(edge.get("object", "")).casefold()
@@ -121,7 +134,7 @@ def validate_anchor_for_question(question_data):
     return True, ""
 
 
-def verify_mcq(mcq, question_data, distractors):
+def verify_mcq(mcq, question_data, distractors, graph=None):
     evidence = question_data.get("evidence", "")
     anchor = question_data.get("anchor", "")
     answer_type = effective_answer_type(question_data)
@@ -142,9 +155,38 @@ def verify_mcq(mcq, question_data, distractors):
         return False, "correct_answer_not_supported"
     if normalize_space(anchor).casefold() in normalize_space(question_data.get("question", "")).casefold():
         return False, "answer_leaks_in_question"
-    relation_supported, relation_reason = question_relation_supported(question_data)
-    if not relation_supported:
-        return False, relation_reason
+    question_plan = question_data.get("question_plan", {}) or {}
+    if question_plan and not question_plan.get("plan_valid", False):
+        reasons = question_plan.get("rejection_reasons", []) or ["unknown"]
+        return False, f"question_plan_invalid:{reasons[0]}"
+    if normalize_space(question_data.get("requested_difficulty", "")).upper() == "HARD":
+        proof = question_plan.get("difficulty_proof", {}) or {}
+        observed = proof.get("observed", {}) or {}
+        if not proof.get("valid"):
+            return False, "hard_difficulty_not_verified"
+        if int(observed.get("supporting_fact_count", 0) or 0) < 2:
+            return False, "hard_requires_two_facts"
+        if int(observed.get("supporting_evidence_count", 0) or 0) < 2:
+            return False, "hard_requires_two_evidence_sentences"
+        if question_data.get("require_multidocument_hard") and int(
+            observed.get("supporting_document_count", 0) or 0
+        ) < 2:
+            return False, "hard_hotpot_requires_two_documents"
+    if question_data.get("compositional_query"):
+        if not any(
+            relation_compatible_with_question(
+                relation,
+                question_data.get("question", ""),
+                relation_direction="answer_is_object",
+                observed_predicate=relation,
+            )
+            for relation in question_data.get("reasoning_relations", []) or []
+        ):
+            return False, "compositional_question_intent_mismatch"
+    else:
+        relation_supported, relation_reason = question_relation_supported(question_data)
+        if not relation_supported:
+            return False, relation_reason
     hard_distractor_reasons = []
     for item in distractors:
         value = normalize_space(item.get("text", ""))
@@ -162,6 +204,27 @@ def verify_mcq(mcq, question_data, distractors):
                 hard_distractor_reasons.append(hard_reason)
     if hard_distractor_reasons:
         return False, f"hard_distractor_failed:{hard_distractor_reasons[0]}"
+    if graph is not None:
+        graph_validation = validate_mcq_against_graph(
+            mcq,
+            question_data,
+            distractors,
+            graph,
+        )
+        mcq["graph_validation"] = graph_validation
+        if not graph_validation.get("valid"):
+            reasons = graph_validation.get("reasons", []) or ["unknown"]
+            return False, f"graph_mcq_validation_failed:{reasons[0]}"
+        difficulty_validation = calibrate_mcq_difficulty(
+            question_data,
+            distractors,
+            graph_validation,
+        )
+        mcq["difficulty_validation"] = difficulty_validation
+        mcq["difficulty"] = difficulty_validation.get("effective_difficulty", "")
+        if not difficulty_validation.get("valid"):
+            reasons = difficulty_validation.get("reasons", []) or ["unknown"]
+            return False, f"difficulty_validation_failed:{reasons[0]}"
     return True, ""
 
 def assemble_mcq(question_data, distractors):
@@ -200,7 +263,14 @@ def assemble_mcq(question_data, distractors):
         "supporting_evidence_sentences": question_data.get("supporting_evidence_sentences", []),
         "supporting_subgraph_strategy": question_data.get("supporting_subgraph_strategy", ""),
         "supporting_edge_count": question_data.get("supporting_edge_count", 0),
+        "supporting_evidence_ids": question_data.get("supporting_evidence_ids", []),
+        "supporting_document_ids": question_data.get("supporting_document_ids", []),
+        "supporting_document_titles": question_data.get("supporting_document_titles", []),
+        "requested_difficulty": question_data.get("requested_difficulty", ""),
+        "question_plan": question_data.get("question_plan", {}),
         "relation_direction": question_data.get("relation_direction", ""),
+        "compositional_query": bool(question_data.get("compositional_query")),
+        "reasoning_relations": question_data.get("reasoning_relations", []),
         "question_source": question_data.get("question_source", "unknown"),
         "qwen_failure_reason": question_data.get("qwen_failure_reason", ""),
         "distractor_metadata": distractors,
@@ -281,6 +351,48 @@ def context_sensitive_answer_type_quota(limit, context_text=None):
     return quota
 
 
+def mcq_quality_metrics(mcqs, skipped=None):
+    mcqs = list(mcqs or [])
+    skipped = list(skipped or [])
+    graph_validated = [item for item in mcqs if item.get("graph_validation")]
+    distractor_analyses = [
+        analysis
+        for item in graph_validated
+        for analysis in (item.get("graph_validation", {}) or {}).get("option_analysis", []) or []
+    ]
+    difficulty_counts = {}
+    for item in mcqs:
+        difficulty = normalize_space(item.get("difficulty", "UNKNOWN")).upper() or "UNKNOWN"
+        difficulty_counts[difficulty] = difficulty_counts.get(difficulty, 0) + 1
+    rejection_counts = {}
+    for item in skipped:
+        reason = normalize_space(item.get("reason", "")) or normalize_space(item.get("stage", "unknown"))
+        rejection_counts[reason] = rejection_counts.get(reason, 0) + 1
+    return {
+        "mcq_count": len(mcqs),
+        "graph_validated_mcq_count": len(graph_validated),
+        "unique_answer_rate": round(
+            sum(bool((item.get("graph_validation", {}) or {}).get("unique_answer")) for item in graph_validated)
+            / len(graph_validated),
+            4,
+        ) if graph_validated else 0.0,
+        "graph_grounded_distractor_rate": round(
+            sum(bool(item.get("graph_type")) for item in distractor_analyses)
+            / len(distractor_analyses),
+            4,
+        ) if distractor_analyses else 0.0,
+        "near_miss_distractor_rate": round(
+            sum(bool(item.get("near_miss")) for item in distractor_analyses)
+            / len(distractor_analyses),
+            4,
+        ) if distractor_analyses else 0.0,
+        "difficulty_counts": dict(sorted(difficulty_counts.items())),
+        "rejection_reason_counts": dict(sorted(rejection_counts.items())),
+        "validator_policy": "graph_mcq_validator_v1",
+        "difficulty_policy": "complete_item_difficulty_v1",
+    }
+
+
 def quota_allows_type(type_counts, answer_type, limit, type_quota):
     if not type_quota:
         return True
@@ -292,7 +404,15 @@ def quota_allows_type(type_counts, answer_type, limit, type_quota):
     return type_counts.get(answer_type, 0) < quota
 
 
-def generate_mcqs(graph, limit=10, min_distractors=3, context_text=None, focus_keyphrases=None, type_quota="auto"):
+def generate_mcqs(
+    graph,
+    limit=10,
+    min_distractors=3,
+    context_text=None,
+    focus_keyphrases=None,
+    type_quota="auto",
+    requested_difficulty="EASY",
+):
     mcqs = []
     skipped = []
     diagnostics = []
@@ -304,7 +424,14 @@ def generate_mcqs(graph, limit=10, min_distractors=3, context_text=None, focus_k
         type_quota = context_sensitive_answer_type_quota(limit, context_text)
 
     ranked_edges = diversify_ranked_edges(rank_edges(graph, context_text=context_text, focus_keyphrases=focus_keyphrases))
-    for edge in ranked_edges:
+    planning = plan_graph_items(
+        graph,
+        ranked_edges,
+        requested_difficulty=requested_difficulty,
+    )
+    for rejection in planning.rejected[:200]:
+        skipped.append({"stage": "item_planning", **rejection})
+    for edge in planning.items:
         if normalize_space(edge.get("subject", "")).casefold() in {"-", "unknown", ""} or normalize_space(edge.get("object", "")).casefold() in {"-", "unknown", ""}:
             skipped.append({
                 "edge": edge,
@@ -322,9 +449,21 @@ def generate_mcqs(graph, limit=10, min_distractors=3, context_text=None, focus_k
             continue
         try:
             question_data = generate_question(edge)
-            for key in ["focus_score", "centrality_score", "keyword_overlap", "focus_penalty", "focus_keyphrases", "claim_id", "claim_status", "questionability_score", "claim_reasons"]:
+            for key in [
+                "focus_score", "centrality_score", "keyword_overlap", "focus_penalty",
+                "focus_keyphrases", "claim_id", "claim_status", "questionability_score",
+                "claim_reasons", "supporting_edge_ids", "supporting_path",
+                "supporting_evidence_sentences", "supporting_evidence_ids",
+                "supporting_document_ids", "supporting_document_titles",
+                "supporting_provenance_complete", "supporting_subgraph_connected",
+                "supporting_evidence_complete", "planning_strategy",
+                "requested_difficulty", "require_multidocument_hard",
+            ]:
                 if key in edge:
                     question_data[key] = edge[key]
+            question_data["supporting_edge_count"] = len(
+                question_data.get("supporting_edge_ids", []) or []
+            )
             anchor_valid, anchor_reason = validate_anchor_for_question(question_data)
             if not anchor_valid:
                 skipped.append({
@@ -362,6 +501,22 @@ def generate_mcqs(graph, limit=10, min_distractors=3, context_text=None, focus_k
                 continue
 
             selected, all_candidates = generate_distractors(question_data, graph, count=3)
+            graph_valid_candidates = []
+            graph_rejected_candidates = []
+            for candidate in all_candidates:
+                validation = validate_distractor_candidate(question_data, candidate, graph)
+                candidate["graph_validation"] = validation
+                if validation.get("valid"):
+                    candidate["graph_grounded"] = True
+                    candidate["graph_type"] = validation.get("graph_type", "")
+                    candidate["failure_reason"] = validation.get("failure_reason", "")
+                    candidate["near_miss"] = bool(validation.get("near_miss"))
+                    candidate["near_miss_score"] = validation.get("near_miss_score", 0.0)
+                    graph_valid_candidates.append(candidate)
+                else:
+                    graph_rejected_candidates.append(candidate)
+            all_candidates = rank_candidates(question_data, graph_valid_candidates)
+            selected = select_ranked_distractors(question_data, all_candidates, 3)
             emergency_candidates = []
             if len(selected) < 3:
                 emergency_candidates = emergency_qwen_distractor_candidates(
@@ -369,13 +524,26 @@ def generate_mcqs(graph, limit=10, min_distractors=3, context_text=None, focus_k
                     previous_candidates=all_candidates,
                     count=7,
                 )
-                all_candidates = rank_candidates(question_data, all_candidates + emergency_candidates)
+                for candidate in emergency_candidates:
+                    validation = validate_distractor_candidate(question_data, candidate, graph)
+                    candidate["graph_validation"] = validation
+                    if validation.get("valid"):
+                        candidate["graph_grounded"] = True
+                        candidate["graph_type"] = validation.get("graph_type", "")
+                        candidate["failure_reason"] = validation.get("failure_reason", "")
+                        candidate["near_miss"] = bool(validation.get("near_miss"))
+                        candidate["near_miss_score"] = validation.get("near_miss_score", 0.0)
+                        all_candidates.append(candidate)
+                    else:
+                        graph_rejected_candidates.append(candidate)
+                all_candidates = rank_candidates(question_data, all_candidates)
                 selected = select_ranked_distractors(question_data, all_candidates, 3)
 
             diagnostics.append({
                 "question_data": question_data,
                 "candidates": all_candidates,
                 "emergency_candidates": emergency_candidates,
+                "graph_rejected_candidates": graph_rejected_candidates,
                 "used_emergency_fallback": bool(emergency_candidates),
                 "option_count": len(selected) + 1,
                 "focus_score": question_data.get("focus_score"),
@@ -391,7 +559,7 @@ def generate_mcqs(graph, limit=10, min_distractors=3, context_text=None, focus_k
                 continue
 
             mcq = assemble_mcq(question_data, selected)
-            verified, verify_reason = verify_mcq(mcq, question_data, selected)
+            verified, verify_reason = verify_mcq(mcq, question_data, selected, graph=graph)
             if not verified:
                 skipped.append({
                     "edge": edge,

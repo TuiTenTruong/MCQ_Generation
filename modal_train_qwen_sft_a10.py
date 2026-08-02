@@ -130,16 +130,26 @@ def train_qwen_trainmcq_sft(sft_jsonl_gzip: bytes, config: dict[str, Any] | None
     input_sft_path.write_text(sft_text if sft_text.endswith("\n") else sft_text + "\n", encoding="utf-8")
 
     def target_for_row(row: dict[str, Any]) -> str:
-        value = row.get("target_question")
+        value = row.get("target_text")
         if value:
             return str(value).strip()
-        value = row.get("target_text")
+        value = row.get("target_question")
         if value:
             return str(value).strip()
         value = row.get("target_distractors")
         if isinstance(value, list):
             return json.dumps({"distractors": value}, ensure_ascii=False)
         return ""
+
+    def question_from_output(value: Any) -> str:
+        text = str(value or "").strip()
+        try:
+            parsed = json.loads(text)
+        except (TypeError, ValueError, json.JSONDecodeError):
+            return text
+        if isinstance(parsed, dict) and parsed.get("question"):
+            return str(parsed["question"]).strip()
+        return text
 
     def load_rows(text: str) -> list[dict[str, Any]]:
         rows: list[dict[str, Any]] = []
@@ -258,14 +268,15 @@ def train_qwen_trainmcq_sft(sft_jsonl_gzip: bytes, config: dict[str, Any] | None
     model = get_peft_model(model, lora_config)
     model.print_trainable_parameters()
 
-    system_prompt = (
+    default_system_prompt = (
         "You are a precise educational item writer. Follow the requested task exactly. "
         "Output only the requested answer."
     )
 
     def build_train_text(row: dict[str, Any]) -> tuple[str, str]:
+        row_system_prompt = str(row.get("system_prompt") or default_system_prompt).strip()
         messages = [
-            {"role": "system", "content": system_prompt},
+            {"role": "system", "content": row_system_prompt},
             {"role": "user", "content": str(row.get("prompt", "")).strip()},
         ]
         prompt = tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
@@ -398,6 +409,8 @@ def train_qwen_trainmcq_sft(sft_jsonl_gzip: bytes, config: dict[str, Any] | None
     generation_records: list[dict[str, Any]] = []
     model.eval()
     for index, row in enumerate(generation_rows):
+        target_output = target_for_row(row)
+        generated_output = generate(row)
         generation_records.append(
             {
                 "index": index,
@@ -407,8 +420,10 @@ def train_qwen_trainmcq_sft(sft_jsonl_gzip: bytes, config: dict[str, Any] | None
                 "difficulty": row_value(row, "difficulty", "sampling_difficulty"),
                 "question_type": str(row.get("question_type") or ""),
                 "target_relation": str(row.get("target_relation") or ""),
-                "target_question": target_for_row(row),
-                "generated_question": generate(row),
+                "target_question": question_from_output(target_output),
+                "generated_question": question_from_output(generated_output),
+                "target_output": target_output,
+                "generated_output": generated_output,
                 "metrics": {},
             }
         )

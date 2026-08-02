@@ -109,7 +109,7 @@ def _canonical_in(text, values):
 def _is_standalone_number(text, node_type=None):
     from . import graph_builder as gb
 
-    doc = gb.nlp(gb.normalize_space(text))
+    doc = gb.cached_nlp(gb.normalize_space(text))
     lexical = [t for t in doc if not t.is_punct and not t.is_space]
     if len(lexical) != 1:
         return False
@@ -121,7 +121,7 @@ def _is_standalone_number(text, node_type=None):
 def _looks_like_instance_object(text):
     from . import graph_builder as gb
 
-    doc = gb.nlp(gb.normalize_space(text))
+    doc = gb.cached_nlp(gb.normalize_space(text))
     content = gb.content_tokens(doc)
     return bool(content and any(t.pos_ in {"NOUN", "PROPN"} for t in content))
 
@@ -216,7 +216,7 @@ def _predicate_grounded(predicate, evidence):
     from . import graph_builder as gb
 
     predicate = gb.normalize_space(predicate).casefold()
-    evidence_doc = gb.nlp(str(evidence or ""))
+    evidence_doc = gb.cached_nlp(str(evidence or ""))
     evidence_lemmas = {
         token.lemma_.casefold()
         for token in evidence_doc
@@ -225,7 +225,7 @@ def _predicate_grounded(predicate, evidence):
         and not token.is_space
     }
     predicate_text = predicate.replace("does_not_", "").replace("attributed_", "").replace("_", " ")
-    predicate_doc = gb.nlp(predicate_text)
+    predicate_doc = gb.cached_nlp(predicate_text)
     predicate_lemmas = [
         token.lemma_.casefold()
         for token in predicate_doc
@@ -280,7 +280,7 @@ def _argument_repair_score(phrase, evidence, role):
     phrase = gb.normalize_space(phrase).strip(" .,:;!?\"'")
     if not phrase:
         return -1.0
-    doc = gb.nlp(phrase)
+    doc = gb.cached_nlp(phrase)
     content = gb.content_tokens(doc)
     if not content:
         return -1.0
@@ -311,12 +311,12 @@ def _repair_argument_span(text, evidence, role):
     needs_repair = (
         gb.has_clause_like_content_verb(text)
         or (role == "subject" and gb.is_suspicious_subject_span(text))
-        or len(gb.content_tokens(gb.nlp(text))) > 6
+        or len(gb.content_tokens(gb.cached_nlp(text))) > 6
     )
     if not needs_repair:
         return text
 
-    doc = gb.nlp(text)
+    doc = gb.cached_nlp(text)
     candidates = [text]
     candidates.extend(ent.text for ent in doc.ents)
     candidates.extend(chunk.text for chunk in doc.noun_chunks)
@@ -409,7 +409,7 @@ def validate_node(candidate):
         reasons.append("bad_node_artifact")
 
     if candidate.source == "keybert":
-        doc = gb.nlp(text)
+        doc = gb.cached_nlp(text)
         content = gb.content_tokens(doc)
         if candidate.keybert_score < 0.32:
             reasons.append("low_keybert_score")
@@ -552,7 +552,13 @@ def validate_triple(candidate):
         object_text = _repair_argument_span(object_text, evidence, "object")
         object_span = _span_offsets(evidence, object_text) if object_text else None
 
-    conjunction_full_object = _conjunction_bound_object_phrase(evidence) if _is_conjunction_bound_context(evidence) else None
+    object_type_hint = str(candidate.features.get("answer_type_hint", "")).upper()
+    object_is_literal_hint = object_type_hint in {"NUMBER", "DURATION", "DIRECTION", "PERCENT", "DATE_TIME"}
+    conjunction_full_object = (
+        _conjunction_bound_object_phrase(evidence)
+        if not object_is_literal_hint and _is_conjunction_bound_context(evidence)
+        else None
+    )
     if conjunction_full_object and object_raw and not object_text and _is_clipped_conjunction_object(object_raw, conjunction_full_object):
         object_text = conjunction_full_object
         object_span = _span_offsets(evidence, object_text)
@@ -564,13 +570,11 @@ def validate_triple(candidate):
         candidate.features["conjunction_full_object"] = conjunction_full_object
         object_text = conjunction_full_object
         object_span = _span_offsets(evidence, object_text)
-    elif _is_conjunction_bound_context(evidence) and object_text:
+    elif not object_is_literal_hint and _is_conjunction_bound_context(evidence) and object_text:
         object_key = gb.canonical_phrase(object_text)
         if len(object_key.split()) <= 4 and not gb.re.search(r"\b(?:and|or)\b|,", object_text, flags=gb.re.IGNORECASE):
             reasons.append("clipped_conjunction_object")
 
-    object_type_hint = str(candidate.features.get("answer_type_hint", "")).upper()
-    object_is_literal_hint = object_type_hint in {"NUMBER", "DURATION", "DIRECTION", "PERCENT", "DATE_TIME"}
     if single_pass_dependency:
         subject_shape_reason = _malformed_dependency_argument_reason(subject or subject_raw, "subject")
         object_shape_reason = _malformed_dependency_argument_reason(
@@ -614,8 +618,8 @@ def validate_triple(candidate):
         else:
             subject_quality = gb.node_quality_score(subject)
             object_quality = gb.node_quality_score(object_text)
-            subject_doc = gb.nlp(subject)
-            object_doc = gb.nlp(object_text)
+            subject_doc = gb.cached_nlp(subject)
+            object_doc = gb.cached_nlp(object_text)
             subject_has_nominal = any(t.pos_ in {"NOUN", "PROPN", "NUM"} for t in gb.content_tokens(subject_doc))
             object_has_nominal = any(t.pos_ in {"NOUN", "PROPN", "NUM", "ADJ"} for t in gb.content_tokens(object_doc))
 
@@ -708,6 +712,7 @@ def validate_triple(candidate):
         if frame_reason:
             reasons.append(frame_reason)
         semantic_supported, semantic_reason, semantic_score = relation_evidence_support({
+            **candidate.features,
             "subject": subject,
             "predicate": predicate,
             "object": object_text,

@@ -17,10 +17,6 @@ DEFAULT_CONTEXT = (
 )
 
 DEFAULT_ADAPTER_PATH = Path("modal_outputs/qwen25-3b-trainmcq-15k-a10-e2-eval-rerun1")
-QUESTION_SYSTEM_PROMPT = (
-    "You generate one English question from masked graph and evidence. "
-    "Output only the question."
-)
 
 
 def positive_int(value: str) -> int:
@@ -489,6 +485,12 @@ class LocalQwenClient:
 def clean_generated_question(text: str) -> str:
     value = str(text or "").strip()
     value = re.sub(r"^```(?:json|text)?\s*|\s*```$", "", value, flags=re.IGNORECASE | re.DOTALL).strip()
+    try:
+        parsed = json.loads(value)
+        if isinstance(parsed, dict) and parsed.get("question"):
+            value = str(parsed["question"]).strip()
+    except (TypeError, ValueError, json.JSONDecodeError):
+        pass
     value = re.sub(r"^\s*(?:question|answer|output)\s*:\s*", "", value, flags=re.IGNORECASE).strip()
     value = value.strip(" \t\r\n\"'`")
     match = re.search(r"([^?\n]{4,}\?)", value)
@@ -986,7 +988,7 @@ def generate_local_sft_question(
         try:
             generator_input, prompt = build_sft_generator_input(prompt_edge, payload, difficulty, repair_hint=last_reason)
             raw_generation = client.generate_chat(
-                QUESTION_SYSTEM_PROMPT,
+                qg.QUESTION_GENERATION_SYSTEM_PROMPT,
                 prompt,
                 max_new_tokens=max_new_tokens,
                 do_sample=False,
@@ -1110,9 +1112,10 @@ def install_local_qwen_hooks(
         required_keys=None,
         generation_profile="question_generation",
     ):
+        user_prompt = payload if isinstance(payload, str) else json.dumps(payload, ensure_ascii=False)
         raw = client.generate_chat(
             system_prompt,
-            json.dumps(payload, ensure_ascii=False),
+            user_prompt,
             max_new_tokens=int(max_new_tokens or 256),
             do_sample=False,
             use_adapter=False,
@@ -1180,9 +1183,7 @@ def install_difficulty_mix_mcq_generator(args: argparse.Namespace, mcq_module: A
     difficulty_order = list(args.difficulty_mix.keys())
     requested_quota = dict(args.difficulty_mix)
     quota_source = "difficulty_mix" if getattr(args, "difficulty_mix_requested", False) else "single_difficulty"
-
-    def remaining_difficulties(remaining: dict[str, int]) -> list[str]:
-        return [difficulty for difficulty in difficulty_order if remaining.get(difficulty, 0) > 0]
+    base_generate_mcqs = mcq_module.generate_mcqs
 
     def generate_mcqs_with_difficulty_mix(
         graph,
@@ -1194,208 +1195,49 @@ def install_difficulty_mix_mcq_generator(args: argparse.Namespace, mcq_module: A
     ):
         total_requested = sum(requested_quota.values())
         effective_limit = min(int(limit or total_requested), total_requested)
-        remaining = dict(requested_quota)
         mcqs = []
         skipped = []
         diagnostics = []
-        used_fact_anchors = set()
-        used_anchor_relation_evidence = set()
         used_questions = set()
-        type_counts: dict[str, int] = {}
-        if type_quota == "auto":
-            type_quota = mcq_module.context_sensitive_answer_type_quota(effective_limit, context_text)
-
-        ranked_edges = mcq_module.diversify_ranked_edges(
-            mcq_module.rank_edges(
-                graph,
-                context_text=context_text,
-                focus_keyphrases=focus_keyphrases,
-            )
-        )
-        setattr(args, "_active_context_edges", ranked_edges)
         setattr(args, "_active_context_text", context_text or "")
         setattr(args, "_active_focus_keyphrases", list(focus_keyphrases or []))
-        for edge in ranked_edges:
-            if sum(remaining.values()) <= max(0, total_requested - effective_limit):
-                break
-            if (
-                mcq_module.normalize_space(edge.get("subject", "")).casefold() in {"-", "unknown", ""}
-                or mcq_module.normalize_space(edge.get("object", "")).casefold() in {"-", "unknown", ""}
-            ):
-                skipped.append({
-                    "edge": edge,
-                    "stage": "trash_edge_filter",
-                    "reason": "Skipped edge with empty or trash subject/object.",
-                })
+        for difficulty in difficulty_order:
+            quota = max(0, int(requested_quota.get(difficulty, 0)))
+            batch_limit = min(quota, max(0, effective_limit - len(mcqs)))
+            if batch_limit <= 0:
                 continue
-            edge_valid, edge_reason = mcq_module.validate_edge_for_question(edge)
-            if not edge_valid:
-                skipped.append({
-                    "edge": edge,
-                    "stage": "edge_validation",
-                    "reason": edge_reason,
-                })
-                continue
-
-            edge_satisfied = False
-            for difficulty in remaining_difficulties(remaining):
-                setattr(args, "_active_difficulty", difficulty)
-                try:
-                    question_data = mcq_module.generate_question(edge)
-                    question_data["requested_difficulty"] = difficulty
-                    question_data["difficulty_quota_source"] = quota_source
-                    for key in [
-                        "focus_score",
-                        "centrality_score",
-                        "keyword_overlap",
-                        "focus_penalty",
-                        "focus_keyphrases",
-                        "claim_id",
-                        "claim_status",
-                        "questionability_score",
-                        "claim_reasons",
-                    ]:
-                        if key in edge:
-                            question_data[key] = edge[key]
-
-                    anchor_valid, anchor_reason = mcq_module.validate_anchor_for_question(question_data)
-                    if not anchor_valid:
-                        skipped.append({
-                            "edge": edge,
-                            "stage": "anchor_validation",
-                            "requested_difficulty": difficulty,
-                            "answer": question_data.get("anchor", ""),
-                            "reason": anchor_reason,
-                        })
-                        continue
-
-                    answer_type = mcq_module.effective_answer_type(question_data)
-                    if not mcq_module.quota_allows_type(type_counts, answer_type, effective_limit, type_quota):
-                        skipped.append({
-                            "edge": edge,
-                            "stage": "type_quota",
-                            "requested_difficulty": difficulty,
-                            "answer_type": answer_type,
-                            "reason": f"Exceeded answer-type quota {answer_type}.",
-                        })
-                        continue
-
-                    fact_anchor_key = mcq_module.triple_fact_key(edge, question_data)
-                    anchor_relation_key = mcq_module.anchor_evidence_relation_key(edge, question_data)
-                    question_key = mcq_module.re.sub(
-                        r"[^a-z0-9]+",
-                        " ",
-                        question_data["question"].casefold(),
-                    ).strip()
-                    if (
-                        fact_anchor_key in used_fact_anchors
-                        or anchor_relation_key in used_anchor_relation_evidence
-                        or question_key in used_questions
-                    ):
-                        skipped.append({
-                            "edge": edge,
-                            "stage": "question_dedup",
-                            "requested_difficulty": difficulty,
-                            "reason": "Duplicate anchor-evidence-relation, fact anchor, or question.",
-                        })
-                        continue
-
-                    selected, all_candidates = mcq_module.generate_distractors(question_data, graph, count=3)
-                    emergency_candidates = []
-                    if len(selected) < 3:
-                        emergency_candidates = mcq_module.emergency_qwen_distractor_candidates(
-                            question_data,
-                            previous_candidates=all_candidates,
-                            count=7,
-                        )
-                        all_candidates = mcq_module.rank_candidates(
-                            question_data,
-                            all_candidates + emergency_candidates,
-                        )
-                        selected = mcq_module.select_ranked_distractors(question_data, all_candidates, 3)
-
-                    diagnostics.append({
-                        "question_data": question_data,
+            setattr(args, "_active_difficulty", difficulty)
+            batch_mcqs, batch_skipped, batch_diagnostics = base_generate_mcqs(
+                graph,
+                limit=batch_limit,
+                min_distractors=min_distractors,
+                context_text=context_text,
+                focus_keyphrases=focus_keyphrases,
+                type_quota=type_quota,
+                requested_difficulty=difficulty,
+            )
+            for item in batch_skipped:
+                skipped.append({"requested_difficulty": difficulty, **item})
+            for item in batch_diagnostics:
+                diagnostics.append({"requested_difficulty": difficulty, **item})
+            for mcq in batch_mcqs:
+                question_key = mcq_module.re.sub(
+                    r"[^a-z0-9]+", " ", str(mcq.get("question", "")).casefold()
+                ).strip()
+                if question_key in used_questions:
+                    skipped.append({
+                        "stage": "question_dedup_across_difficulty",
                         "requested_difficulty": difficulty,
-                        "candidates": all_candidates,
-                        "emergency_candidates": emergency_candidates,
-                        "used_emergency_fallback": bool(emergency_candidates),
-                        "option_count": len(selected) + 1,
-                        "focus_score": question_data.get("focus_score"),
-                        "keyword_overlap": question_data.get("keyword_overlap"),
-                        "centrality_score": question_data.get("centrality_score"),
-                        "supporting_subgraph_strategy": question_data.get("supporting_subgraph_strategy"),
-                        "supporting_edge_count": question_data.get("supporting_edge_count"),
+                        "reason": "Duplicate question across difficulty batches.",
                     })
-                    if len(selected) < max(3, min_distractors):
-                        skipped.append({
-                            "edge": edge,
-                            "stage": "distractor_count",
-                            "requested_difficulty": difficulty,
-                            "reason": "Khong du 3 distractor hop le de tao 4 lua chon.",
-                        })
-                        continue
-
-                    mcq = mcq_module.assemble_mcq(question_data, selected)
-                    verified, verify_reason = mcq_module.verify_mcq(mcq, question_data, selected)
-                    if not verified:
-                        skipped.append({
-                            "edge": edge,
-                            "stage": "final_verifier",
-                            "requested_difficulty": difficulty,
-                            "answer": question_data.get("anchor", ""),
-                            "reason": verify_reason,
-                        })
-                        diagnostics.append({
-                            "stage": "final_verifier_failed",
-                            "requested_difficulty": difficulty,
-                            "question_data": question_data,
-                            "selected": selected,
-                            "reason": verify_reason,
-                        })
-                        continue
-
-                    mcq["requested_difficulty"] = difficulty
-                    mcq["difficulty_quota_source"] = quota_source
-                    mcqs.append(mcq)
-                    remaining[difficulty] -= 1
-                    type_counts[answer_type] = type_counts.get(answer_type, 0) + 1
-                    used_fact_anchors.add(fact_anchor_key)
-                    used_anchor_relation_evidence.add(anchor_relation_key)
-                    used_questions.add(question_key)
-                    edge_satisfied = True
+                    continue
+                mcq["requested_difficulty"] = difficulty
+                mcq["difficulty_quota_source"] = quota_source
+                mcqs.append(mcq)
+                used_questions.add(question_key)
+                if len(mcqs) >= effective_limit:
                     break
-                except ValueError as error:
-                    diagnostics.append({
-                        "stage": "question_generation_failed",
-                        "edge": edge,
-                        "requested_difficulty": difficulty,
-                        "error_type": type(error).__name__,
-                        "error": str(error),
-                    })
-                    skipped.append({
-                        "edge": edge,
-                        "stage": "question_generation",
-                        "requested_difficulty": difficulty,
-                        "error_type": type(error).__name__,
-                        "reason": str(error),
-                    })
-                except Exception as error:
-                    diagnostics.append({
-                        "stage": "pipeline_error",
-                        "edge": edge,
-                        "requested_difficulty": difficulty,
-                        "error_type": type(error).__name__,
-                        "error": str(error),
-                    })
-                    skipped.append({
-                        "edge": edge,
-                        "stage": "pipeline_error",
-                        "requested_difficulty": difficulty,
-                        "error_type": type(error).__name__,
-                        "reason": str(error),
-                    })
-            if edge_satisfied and len(mcqs) >= effective_limit:
+            if len(mcqs) >= effective_limit:
                 break
 
         setattr(args, "_active_difficulty", args.difficulty)

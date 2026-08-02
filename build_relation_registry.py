@@ -89,7 +89,7 @@ RELATIONS = {
         family="partonomy", domain=["PERSON", "ORGANIZATION"], range=["ORGANIZATION"],
         question_types=["WHICH_ORGANIZATION", "WHAT_OBJECT"], inverse="has_member",
         aliases=["member of", "belong to", "belong", "affiliate", "affiliated with",
-                 "associate with", "associated with", "join", "part of"]),
+                 "associate with", "associated with", "part of"]),
 
     # -- spatial ------------------------------------------------------------
     "located_in": dict(
@@ -99,18 +99,33 @@ RELATIONS = {
                  "situate", "situate in", "situated in", "situate on", "situated on",
                  "locate on", "located on", "locate at", "located at", "lie in", "sit in",
                  "sit of", "stand in", "find in", "found in", "occupy", "live in", "reside in",
-                 "locate between", "located between", "set in"]),
+                 "locate between", "located between", "set in", "play at"]),
     "near": dict(
         family="spatial", domain=["ENTITY"], range=["LOCATION"],
         question_types=["WHERE", "WHICH_LOCATION"],
         aliases=["near", "be near", "close to", "be close to", "adjacent to", "be adjacent to",
                  "in proximity to", "proximity to", "border", "borders", "surround by",
                  "surrounded by", "next to"]),
+    "flows_into": dict(
+        family="spatial", domain=["BODY_OF_WATER", "LOCATION"],
+        range=["BODY_OF_WATER", "LOCATION"],
+        question_types=["WHAT_OBJECT", "WHICH_LOCATION"],
+        aliases=["flow into", "flows into", "flow to", "flows to", "empty into",
+                 "empties into", "drain into", "drains into"]),
     "headquartered_in": dict(
         family="spatial", domain=["ORGANIZATION"], range=["LOCATION"],
         question_types=["WHERE", "WHICH_LOCATION"],
-        aliases=["headquartered in", "headquarter in", "base in", "based in", "base",
+        aliases=["headquartered in", "headquartered at", "headquarter in", "headquarter at",
+                 "base in", "based in", "base",
                  "based", "operate from", "operates from"]),
+    "has_capital": dict(
+        family="spatial", domain=["ENTITY", "LOCATION", "ORGANIZATION"], range=["LOCATION"],
+        question_types=["WHAT_OBJECT", "WHICH_LOCATION", "WHERE"],
+        aliases=["has capital", "capital", "capital at", "capital in"]),
+    "event_location": dict(
+        family="spatial", domain=["EVENT"], range=["LOCATION"],
+        question_types=["WHERE", "WHICH_LOCATION"],
+        aliases=["event location", "venue", "held at", "held in"]),
     "origin_location": dict(
         family="spatial", domain=["ENTITY", "PERSON"], range=["LOCATION"],
         question_types=["WHERE", "WHICH_LOCATION"],
@@ -136,8 +151,8 @@ RELATIONS = {
         question_types=["WHEN", "WHERE"],
         aliases=["died in", "die in", "death", "death date", "date of death", "pass away in"]),
     "founded_in": dict(
-        family="temporal", domain=["ORGANIZATION"], range=["DATE_TIME"],
-        question_types=["WHEN"],
+        family="temporal", domain=["ORGANIZATION"], range=["DATE_TIME", "LOCATION"],
+        question_types=["WHEN", "WHERE"],
         # "found in" is deliberately absent: it is ambiguous between locating and
         # establishing, and normalize_predicate resolves it from the object type.
         aliases=["founded in", "establish", "established", "established in",
@@ -167,6 +182,14 @@ RELATIONS = {
         question_types=["WHEN"],
         aliases=["acquired in", "acquire in", "acquisition date", "acquisition year",
                  "buy in", "purchase in"]),
+    "recorded_in": dict(
+        family="temporal", domain=["WORK_OF_ART"], range=["DATE_TIME"],
+        question_types=["WHEN"],
+        aliases=["record in", "recorded in", "recording date", "recording year"]),
+    "inducted_in": dict(
+        family="temporal", domain=["PERSON", "ORGANIZATION"], range=["DATE_TIME"],
+        question_types=["WHEN"],
+        aliases=["induct in", "inducted in", "hall of fame induction", "member since"]),
     "precedes": dict(
         family="temporal", domain=["EVENT"], range=["EVENT"], inverse="follows",
         question_types=["WHAT_OBJECT", "WHEN"],
@@ -181,7 +204,9 @@ RELATIONS = {
         family="creation", domain=["WORK_OF_ART", "CONCEPT"], range=["PERSON", "ORGANIZATION"],
         question_types=["WHO", "WHICH_PERSON"], inverse="creator_of",
         aliases=["created by", "create by", "creator", "make by", "made by", "coin by",
-                 "coined by", "propose by", "proposed by", "introduce by", "introduced by"]),
+                 "coined by", "propose by", "proposed by", "introduce by", "introduced by",
+                 "paint by", "painted by", "draw by", "drawn by", "illustrate by",
+                 "illustrated by"]),
     "written_by": dict(
         family="creation", domain=["WORK_OF_ART"], range=["PERSON"],
         question_types=["WHO", "WHICH_PERSON"],
@@ -202,7 +227,12 @@ RELATIONS = {
     "composed_by": dict(
         family="creation", domain=["WORK_OF_ART"], range=["PERSON"],
         question_types=["WHO", "WHICH_PERSON"],
-        aliases=["composed by", "compose by", "composer", "compose in", "composed in"]),
+        aliases=["composed by", "compose by", "composer"]),
+    "composed_in_language": dict(
+        family="creation", domain=["PERSON", "WORK_OF_ART", "CONCEPT"],
+        range=["LANGUAGE", "CONCEPT"],
+        question_types=["WHAT_OBJECT"],
+        aliases=["compose in", "composed in", "written in language"]),
     "developed_by": dict(
         family="creation", domain=["PRODUCT", "CONCEPT"], range=["PERSON", "ORGANIZATION"],
         question_types=["WHO", "WHICH_ORGANIZATION"],
@@ -224,7 +254,7 @@ RELATIONS = {
     "discovered_by": dict(
         family="creation", domain=["CONCEPT"], range=["PERSON"],
         question_types=["WHO", "WHICH_PERSON"],
-        aliases=["discovered by", "discover by", "discover", "find by", "found by observation",
+        aliases=["discovered by", "discover by", "discover", "found by observation",
                  "identify by", "identified by"]),
     "invented_by": dict(
         family="creation", domain=["PRODUCT", "CONCEPT"], range=["PERSON"],
@@ -241,14 +271,17 @@ RELATIONS = {
     "features": dict(
         family="participation", domain=["WORK_OF_ART"], range=["PERSON", "CONCEPT"],
         question_types=["WHO", "WHAT_OBJECT"],
-        aliases=["feature", "features", "featured", "showcase", "present", "portray"]),
+        aliases=["feature", "features", "featured", "showcase", "present"]),
+    "portrays": dict(
+        family="participation", domain=["PERSON"], range=["PERSON", "CONCEPT"],
+        question_types=["WHO", "WHICH_PERSON", "WHAT_OBJECT"],
+        aliases=["portray", "portrays", "portrayed", "portraying", "play character"]),
     "plays_for": dict(
         family="participation", domain=["PERSON"], range=["ORGANIZATION"],
         question_types=["WHICH_ORGANIZATION", "WHO"],
-        aliases=["play for", "plays for", "play in", "play on", "play at", "play as",
-                 "sign for", "sign with"]),
+        aliases=["play for", "plays for"]),
     "performs_in": dict(
-        family="participation", domain=["PERSON"], range=["EVENT", "LOCATION"],
+        family="participation", domain=["PERSON"], range=["EVENT", "LOCATION", "CONCEPT"],
         question_types=["WHERE", "WHAT_OBJECT"],
         aliases=["perform in", "performs in", "performed in", "perform at", "tour in"]),
     "participant": dict(
@@ -265,9 +298,10 @@ RELATIONS = {
                  "have occupation in", "job", "career", "work as", "serve as", "served as",
                  "actor", "actress", "musician", "author of profession"]),
     "has_nationality": dict(
-        family="person_attribute", domain=["PERSON"], range=["NORP", "LOCATION"],
+        family="person_attribute", domain=["ENTITY", "PERSON"], range=["NORP", "LOCATION"],
         question_types=["WHAT_OBJECT", "WHICH_LOCATION"],
-        aliases=["nationality", "citizenship", "country", "citizen of", "national of"]),
+        aliases=["nationality", "citizenship", "country", "citizen of", "national of",
+                 "have nationality"]),
     "has_title": dict(
         family="person_attribute", domain=["PERSON"], range=["CONCEPT"],
         question_types=["WHAT_OBJECT"],
@@ -304,8 +338,12 @@ RELATIONS = {
     "operated_by": dict(
         family="organisation", domain=["ENTITY"], range=["ORGANIZATION"],
         question_types=["WHO", "WHICH_ORGANIZATION"],
-        aliases=["operated by", "operate by", "operate", "manage by", "managed by",
+        aliases=["operated by", "operate by", "manage by", "managed by",
                  "maintain by", "maintained by", "staff by", "staffed by"]),
+    "operates": dict(
+        family="organisation", domain=["ORGANIZATION", "PERSON"], range=["ENTITY"],
+        question_types=["WHAT_OBJECT", "WHICH_ORGANIZATION"], inverse="operated_by",
+        aliases=["operate", "operates"]),
     "employs": dict(
         family="organisation", domain=["ORGANIZATION"], range=["PERSON"],
         question_types=["WHO", "HOW_MANY"], inverse="employed_by",
@@ -326,7 +364,11 @@ RELATIONS = {
         family="causal", domain=["ENTITY"], range=["ENTITY"], inverse="influences",
         question_types=["WHO", "WHAT_OBJECT"],
         aliases=["influenced by", "influence by", "influence", "inspire by", "inspired by",
-                 "base on", "based on", "derive from", "derived from", "adapt from"]),
+                 "base on", "based on", "derive from", "derived from"]),
+    "adapted_from": dict(
+        family="creation", domain=["WORK_OF_ART"], range=["WORK_OF_ART"],
+        question_types=["WHAT_OBJECT", "WHICH_WORK_OF_ART"],
+        aliases=["adapt from", "adapted from"]),
     "condition_for": dict(
         family="causal", domain=["CONCEPT"], range=["CONCEPT"],
         question_types=["WHEN", "WHY_CAUSE"],
@@ -382,6 +424,11 @@ RELATIONS = {
         family="quantity", domain=["LOCATION"], range=["NUMBER"],
         question_types=["HOW_MANY"],
         aliases=["population", "population of", "inhabitant count", "resident count"]),
+    "has_capacity": dict(
+        family="quantity", domain=["FACILITY", "LOCATION", "ENTITY"], range=["NUMBER"],
+        question_types=["HOW_MANY"],
+        aliases=["capacity", "capacity of", "seating capacity", "seat count",
+                 "spectator capacity", "holds up to", "accommodates"]),
     "has_duration": dict(
         family="quantity", domain=["EVENT"], range=["DURATION"],
         question_types=["HOW_LONG"],
@@ -412,12 +459,16 @@ RELATIONS = {
         family="communication", domain=["CONCEPT"], range=["WORK_OF_ART"],
         question_types=["WHICH_WORK_OF_ART", "WHERE"],
         aliases=["described in", "describe in", "mention in", "mentioned in", "cite in",
-                 "cited in", "record in", "recorded in", "document in"]),
+                 "cited in", "document in"]),
     "awarded": dict(
         family="communication", domain=["PERSON", "WORK_OF_ART"], range=["CONCEPT"],
         question_types=["WHAT_OBJECT", "WHICH_OBJECT"],
-        aliases=["award", "awarded", "award to", "receive award", "win", "won", "nominate for",
+        aliases=["award", "awarded", "award to", "receive award", "nominate for",
                  "nominated for", "honour with", "honor with"]),
+    "won": dict(
+        family="achievement", domain=["PERSON", "ORGANIZATION", "WORK_OF_ART"], range=["CONCEPT", "EVENT"],
+        question_types=["WHO", "WHICH_PERSON", "WHICH_ORGANIZATION", "WHAT_OBJECT"],
+        aliases=["win", "won"]),
 
     # -- active-voice counterparts ------------------------------------------
     # The extractor emits both voices ("X --direct--> film" and
@@ -523,7 +574,7 @@ def build_registry() -> dict:
         "manual_prior": 0.25,
     }
     return {
-        "version": "trainmcq_relations_v1",
+        "version": "trainmcq_relations_v10",
         "description": (
             "Closed relation vocabulary for question generation. Predicates outside "
             "this set resolve to open_relation and are excluded from MCQ targets."
@@ -533,7 +584,7 @@ def build_registry() -> dict:
 
 
 def report_coverage(registry: dict, shard_dir: Path) -> None:
-    path = shard_dir / "qa_oracle_graphs.jsonl"
+    path = shard_dir / "raw_graphs.jsonl"
     if not path.exists():
         print(f"(no shard at {path}, skipping coverage report)")
         return

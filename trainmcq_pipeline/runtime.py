@@ -85,6 +85,36 @@ def runtime_manifest():
         "seed": int(get_pipeline_config().get("seed", 42)),
     }
 
+
+def assert_required_backends(
+    *,
+    require_embedding=True,
+    require_keyword=True,
+):
+    """Fail before extraction when a production run silently degraded."""
+    failures = []
+    embedding = RUNTIME_BACKENDS.get("embedding_model", {})
+    keyword = RUNTIME_BACKENDS.get("keyword_model", {})
+    if require_embedding and embedding.get("backend") != "sentence_transformer":
+        failures.append(
+            "embedding_model="
+            + str(embedding.get("backend") or "unavailable")
+            + (f" ({embedding.get('fallback_reason')})" if embedding.get("fallback_reason") else "")
+        )
+    if require_keyword and keyword.get("backend") != "keybert":
+        failures.append(
+            "keyword_model="
+            + str(keyword.get("backend") or "unavailable")
+            + (f" ({keyword.get('fallback_reason')})" if keyword.get("fallback_reason") else "")
+        )
+    if failures:
+        raise RuntimeError(
+            "Required production runtime backends are unavailable: "
+            + "; ".join(failures)
+            + ". Cache/install the models or explicitly run with runtime fallbacks enabled."
+        )
+    return runtime_manifest()
+
 for _stream in (sys.stdout, sys.stderr):
     try:
         _stream.reconfigure(encoding="utf-8", errors="replace")
@@ -235,7 +265,12 @@ def load_embedding_model():
 
 
 def load_keyword_model(model):
+    strict_mode = _strict_runtime_enabled()
     if _env_flag("TRAINMCQ_FORCE_SIMPLE_KEYWORD", False):
+        if strict_mode:
+            raise RuntimeError(
+                "TRAINMCQ_FORCE_SIMPLE_KEYWORD is incompatible with strict runtime mode."
+            )
         print("Using simple keyword fallback by request.")
         _record_backend(
             "keyword_model",
@@ -244,6 +279,8 @@ def load_keyword_model(model):
         )
         return SimpleKeywordModel(model)
     if KeyBERT is None:
+        if strict_mode:
+            raise RuntimeError("KeyBERT unavailable and strict runtime mode is enabled.")
         _record_backend("keyword_model", "simple_keyword", fallback_reason="keybert_import_failed")
         return SimpleKeywordModel(model)
     try:
@@ -251,6 +288,8 @@ def load_keyword_model(model):
         _record_backend("keyword_model", "keybert")
         return keyword
     except Exception as error:
+        if strict_mode:
+            raise RuntimeError(f"KeyBERT load failed in strict runtime mode: {error}") from error
         print(f"KeyBERT load failed; using simple keyword fallback: {error}")
         _record_backend("keyword_model", "simple_keyword", fallback_reason=str(error))
         return SimpleKeywordModel(model)

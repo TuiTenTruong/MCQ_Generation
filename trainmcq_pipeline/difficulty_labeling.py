@@ -71,6 +71,32 @@ def _token_overlap(left, right):
     return len(left_tokens & right_tokens) / max(1, len(left_tokens))
 
 
+def _supporting_paths_connected(paths):
+    endpoint_sets = []
+    for path in paths or []:
+        if not isinstance(path, (list, tuple)) or len(path) < 3:
+            continue
+        endpoints = {
+            normalize_space(path[0]).casefold(),
+            normalize_space(path[2]).casefold(),
+        }
+        endpoints.discard("")
+        if endpoints:
+            endpoint_sets.append(endpoints)
+    if not endpoint_sets:
+        return False
+    connected = set(endpoint_sets[0])
+    remaining = endpoint_sets[1:]
+    while remaining:
+        newly_connected = [values for values in remaining if values & connected]
+        if not newly_connected:
+            return False
+        for values in newly_connected:
+            connected.update(values)
+            remaining.remove(values)
+    return True
+
+
 def structural_features_from_alignment(alignment):
     supporting_edges = list(dict.fromkeys(alignment.get("supporting_edge_ids", []) or []))
     supporting_paths = alignment.get("supporting_path", []) or []
@@ -98,8 +124,30 @@ def structural_features_from_alignment(alignment):
             relations.add(normalize_space(path[1]).casefold().replace(" ", "_"))
             relation_count += 1
     supporting_sentence_count = len(evidence_sentences)
-    hops = max(1, len(supporting_edges), relation_count)
+    supporting_evidence_ids = list(dict.fromkeys(
+        normalize_space(value)
+        for value in alignment.get("supporting_evidence_ids", []) or []
+        if normalize_space(value)
+    ))
+    supporting_document_ids = list(dict.fromkeys(
+        normalize_space(value)
+        for value in alignment.get("supporting_document_ids", []) or []
+        if normalize_space(value)
+    ))
+    subgraph_connected = alignment.get("supporting_subgraph_connected")
+    if subgraph_connected is None:
+        subgraph_connected = _supporting_paths_connected(supporting_paths)
+    supporting_fact_count = max(len(supporting_edges), relation_count)
+    hops = max(1, supporting_fact_count) if subgraph_connected else 1
     relation_total = max(1, len(relations), relation_count, len(supporting_edges))
+    provenance_complete = bool(
+        alignment.get("supporting_provenance_complete")
+        or (supporting_evidence_ids and supporting_document_ids)
+    )
+    verified_multihop = bool(supporting_fact_count >= 2 and subgraph_connected)
+    verified_multidocument = bool(
+        provenance_complete and len(supporting_document_ids) >= 2
+    )
     span_metadata = alignment.get("evidence_answer_span", {}) or {}
     direct_answer_span = bool(span_metadata.get("valid"))
     if not span_metadata and normalize_space(alignment.get("answer", "")):
@@ -128,7 +176,12 @@ def structural_features_from_alignment(alignment):
         specificity = 0.5
     return {
         "reasoning_hops": hops,
+        "supporting_fact_count": supporting_fact_count,
+        "supporting_subgraph_connected": bool(subgraph_connected),
         "supporting_sentence_count": supporting_sentence_count,
+        "supporting_evidence_id_count": len(supporting_evidence_ids),
+        "supporting_document_count": len(supporting_document_ids),
+        "supporting_provenance_complete": provenance_complete,
         "supporting_node_count": len([node for node in node_ids if node]),
         "supporting_relation_count": relation_total,
         "has_inverse_relation": alignment.get("relation_direction") == "answer_is_subject",
@@ -152,6 +205,8 @@ def structural_features_from_alignment(alignment):
         "is_hotpotqa_medium": hotpotqa_level == "medium",
         "is_hotpotqa_comparison": hotpotqa_type == "comparison",
         "question_has_comparison_cue": question_has_comparison,
+        "verified_multihop": verified_multihop,
+        "verified_multidocument": verified_multidocument,
     }
 
 
@@ -190,16 +245,20 @@ def difficulty_score(features):
     # Floors make labels interpretable without manufacturing HARD examples from
     # a single edge. Multi-fact paths are structurally hard; a direct causal,
     # method, purpose, comparison, or inverse fact is at most a medium step.
-    if int(features.get("reasoning_hops", 1) or 1) >= 2:
+    if features.get("verified_multihop"):
         score = max(score, 0.70)
     elif causal_or_method or comparison:
         score = max(score, 0.40)
     elif inverse:
         score = max(score, 0.35)
-    if features.get("is_hotpotqa_hard") or features.get("is_hotpotqa_comparison"):
-        score = max(score, 0.70)
-    elif features.get("is_hotpotqa_medium"):
-        score = max(score, 0.40)
+    # Dataset labels are descriptive metadata, not a proof of structural
+    # difficulty.  HotpotQA becomes HARD only when graph provenance verifies a
+    # connected multi-hop, multi-document path.
+    if features.get("is_hotpotqa"):
+        if features.get("verified_multihop") and features.get("verified_multidocument"):
+            score = max(score, 0.70)
+        elif features.get("is_hotpotqa_medium") or features.get("is_hotpotqa_hard"):
+            score = max(score, 0.40)
     return round(max(0.0, min(1.0, score)), 4)
 
 
@@ -215,4 +274,61 @@ def difficulty_label(score):
 def label_alignment_difficulty(alignment):
     features = structural_features_from_alignment(alignment)
     score = difficulty_score(features)
-    return difficulty_label(score), score, features
+    label = difficulty_label(score)
+    if label == "HARD" and not features.get("verified_multihop"):
+        label = "MEDIUM"
+    if (
+        label == "HARD"
+        and features.get("is_hotpotqa")
+        and not features.get("verified_multidocument")
+    ):
+        label = "MEDIUM"
+    return label, score, features
+
+
+def calibrate_mcq_difficulty(question_data, distractors, graph_validation):
+    """Confirm difficulty only after the complete option set exists."""
+
+    requested = normalize_space(question_data.get("requested_difficulty", "EASY")).upper()
+    plan = question_data.get("question_plan", {}) or {}
+    proof = plan.get("difficulty_proof", {}) or {}
+    analyses = graph_validation.get("option_analysis", []) or []
+    graph_grounded_count = sum(bool(item.get("graph_type")) for item in analyses)
+    near_miss_count = sum(bool(item.get("near_miss")) for item in analyses)
+    near_scores = [float(item.get("near_miss_score", 0.0) or 0.0) for item in analyses]
+    reasons = []
+    if not graph_validation.get("unique_answer"):
+        reasons.append("difficulty_unique_answer_not_verified")
+    if graph_grounded_count != 3:
+        reasons.append("difficulty_requires_three_graph_grounded_distractors")
+    if requested == "HARD":
+        if not proof.get("valid"):
+            reasons.append("hard_structural_proof_invalid")
+        if near_miss_count != 3:
+            reasons.append("hard_requires_three_near_miss_distractors")
+    elif requested == "MEDIUM":
+        if near_miss_count < 2:
+            reasons.append("medium_requires_two_near_miss_distractors")
+    elif requested != "EASY":
+        reasons.append("invalid_requested_difficulty")
+
+    if requested == "HARD" and near_miss_count < 3:
+        effective = "MEDIUM"
+    elif requested == "MEDIUM" and near_miss_count < 2:
+        effective = "EASY"
+    else:
+        effective = requested
+    return {
+        "valid": not reasons and effective == requested,
+        "requested_difficulty": requested,
+        "effective_difficulty": effective,
+        "reasons": list(dict.fromkeys(reasons)),
+        "features": {
+            "graph_grounded_distractor_count": graph_grounded_count,
+            "near_miss_distractor_count": near_miss_count,
+            "mean_near_miss_score": round(sum(near_scores) / len(near_scores), 4) if near_scores else 0.0,
+            "unique_answer": bool(graph_validation.get("unique_answer")),
+            "structural_plan_valid": bool(proof.get("valid")),
+        },
+        "policy_version": "complete_item_difficulty_v1",
+    }

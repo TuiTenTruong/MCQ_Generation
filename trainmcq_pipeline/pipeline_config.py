@@ -18,6 +18,14 @@ DEFAULT_GRAPH_PIPELINE_CONFIG = {
     "version": "inline_fallback",
     "dataset_version": "local_trainmcq_inline",
     "seed": 42,
+    "contracts": {
+        "evidence_provenance": "document_sentence_v1",
+        "question_plan": "graph_first_question_plan_v2",
+        "question_generator": "masked_question_plan_v3",
+        "question_output": "question_json_v2",
+        "mcq_validator": "graph_mcq_validator_v1",
+        "difficulty": "complete_item_difficulty_v1",
+    },
     "graph": {
         "node_min_score": 0.35,
         "edge_min_score": 0.40,
@@ -35,6 +43,10 @@ DEFAULT_GRAPH_PIPELINE_CONFIG = {
     "sft": {
         "min_relation_specificity": 0.50,
         "strict_graph_origins": ["raw_extractor_graph"],
+        # Kept opt-in for diagnostic comparisons.  Production strict export
+        # remains raw-graph-only; extraction promotes safe dependency frames.
+        "evidence_grounded_projection": False,
+        "allow_dynamic_evidence_relations": True,
         # "graph" conditions the generator on structural difficulty; "sampling"
         # restores the dataset-heuristic label.
         "difficulty_label_source": "graph",
@@ -327,7 +339,9 @@ def relation_entry(predicate):
     if key in relations:
         entry = deepcopy(relations[key])
         entry.setdefault("canonical_id", key)
-        entry.setdefault("open_relation", False)
+        entry["open_relation"] = bool(
+            entry.get("open_relation") or entry.get("canonical_id") == "open_relation"
+        )
         return entry
     for canonical_id, entry in relations.items():
         aliases = entry.get("aliases", []) or []
@@ -335,12 +349,71 @@ def relation_entry(predicate):
         if key in alias_keys:
             resolved = deepcopy(entry)
             resolved.setdefault("canonical_id", canonical_id)
-            resolved.setdefault("open_relation", False)
+            resolved["open_relation"] = bool(
+                resolved.get("open_relation") or canonical_id == "open_relation"
+            )
             return resolved
     open_entry = deepcopy(relations.get("open_relation", DEFAULT_RELATION_REGISTRY["relations"]["open_relation"]))
     open_entry["observed_relation"] = str(predicate or "")
     open_entry["open_relation"] = True
     return open_entry
+
+
+MONEY_RELATION_RE = re.compile(
+    r"(?:[$€£¥]\s*\d|\b\d[\d,.]*\s*(?:million|billion|trillion)?\s*"
+    r"(?:dollars?|euros?|pounds?|yen|usd|eur|gbp)\b)",
+    flags=re.IGNORECASE,
+)
+
+
+def contextual_relation_entry(predicate, *, object_text="", evidence=""):
+    """Resolve only high-precision unknown surfaces onto the closed registry."""
+    observed = _normalize_relation_key(predicate)
+    entry = relation_entry(observed)
+    if not entry.get("open_relation"):
+        entry["observed_relation"] = str(predicate or "")
+        return entry
+
+    evidence_key = str(evidence or "").casefold()
+    safe_alias = None
+    if observed in {"join", "joins", "joined"}:
+        if re.search(r"\b(?:river|stream|tributary|waterway)\b", evidence_key):
+            safe_alias = "flows_into"
+        elif re.search(
+            r"\bjoin(?:ed|s)?\s+(?:the\s+)?(?:band|club|company|group|organization|team)\b",
+            evidence_key,
+        ):
+            safe_alias = "member_of"
+
+    safe_alias = safe_alias or {
+        "born_on": "born_in",
+        "bear_on": "born_in",
+        "executed_by": "created_by",
+        "redo_by": "created_by",
+        "redone_by": "created_by",
+        "painted_by": "created_by",
+        "drawn_by": "created_by",
+        "illustrated_by": "created_by",
+        "authored_by": "written_by",
+        "penned_by": "written_by",
+        "directed_by": "directed_by",
+        "produced_by": "produced_by",
+        "composed_by": "composed_by",
+        "established_by": "founded_by",
+        "located_off": "located_in",
+        "lie_off": "located_in",
+        "lies_off": "located_in",
+    }.get(observed)
+    if not safe_alias and observed in {"amount", "amount_to", "total", "total_to"}:
+        value_text = " ".join([str(object_text or ""), str(evidence or "")])
+        if MONEY_RELATION_RE.search(value_text):
+            safe_alias = "has_value"
+    if safe_alias:
+        resolved = relation_entry(safe_alias)
+        resolved["observed_relation"] = str(predicate or "")
+        resolved["contextual_mapping"] = True
+        return resolved
+    return entry
 
 
 # Node candidates that are derived from an already-extracted triple carry a

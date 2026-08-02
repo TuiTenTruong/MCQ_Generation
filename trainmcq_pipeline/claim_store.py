@@ -22,6 +22,9 @@ class EvidenceSpan:
     page: int | None = None
     section: str = ""
     sentence_id: str = ""
+    evidence_id: str = ""
+    title: str = ""
+    is_supporting: bool = False
 
 
 @dataclass
@@ -39,6 +42,8 @@ class Claim:
     reasons: list[str] = field(default_factory=list)
     triple: dict = field(default_factory=dict)
     extractor_agreement: list[str] = field(default_factory=list)
+    graph_support_eligible: bool = False
+    mcq_target_eligible: bool = False
 
 
 def load_claim_schema():
@@ -102,13 +107,20 @@ def _relation_schema_entry(predicate, schema):
 
 
 def evidence_span_from_triple(triple, doc_id="", sentence_id=""):
+    from .provenance import provenance_fields
+
     evidence = normalize_space(triple.get("evidence", ""))
+    provenance = provenance_fields(triple)
+    primary = next(iter(provenance.get("evidence_records", []) or []), {})
     return EvidenceSpan(
         text=evidence,
         char_start=0,
         char_end=len(evidence),
-        doc_id=doc_id,
-        sentence_id=sentence_id,
+        doc_id=primary.get("document_id", primary.get("doc_id", "")) or doc_id,
+        sentence_id=str(primary.get("sentence_id", sentence_id) or sentence_id),
+        evidence_id=primary.get("evidence_id", ""),
+        title=primary.get("title", ""),
+        is_supporting=bool(primary.get("is_supporting", False)),
     )
 
 
@@ -273,13 +285,52 @@ def _claim_status(triple, q_score, schema_entry, schema, semantic_result=None):
             "adornment_marker_missing",
             "adornment_subject_incomplete",
             "adornment_object_incomplete",
-        })
+            "relation_domain_type_mismatch",
+            "relation_range_type_mismatch",
+            "instance_type_not_concept",
+            "instance_argument_not_supported",
+            "birth_argument_not_supported",
+            "occupation_argument_not_supported",
+            "stars_in_argument_not_supported",
+            "plays_for_argument_not_supported",
+            "houses_argument_not_supported",
+            "headquartered_in_argument_not_supported",
+            "origin_location_argument_not_supported",
+            "founded_in_argument_not_supported",
+        }) or any(
+            reason.endswith("_argument_not_supported")
+            for reason in reasons
+        )
         return ("rejected" if hard_rejection or q_score < uncertain_threshold else "uncertain"), reasons
     return "accepted", []
 
 
+SUPPORT_ONLY_CLAIM_REASONS = {
+    "relation_not_mcq_enabled",
+    "low_questionability_score",
+}
+
+
+def _claim_eligibility(status, reasons, schema_entry, semantic_result):
+    """Separate evidence retention from permission to become an MCQ target."""
+    semantic_supported = bool(semantic_result and semantic_result[0])
+    support_blockers = set(reasons or []) - SUPPORT_ONLY_CLAIM_REASONS
+    graph_support_eligible = bool(
+        status != "rejected"
+        and semantic_supported
+        and not support_blockers
+    )
+    mcq_target_eligible = bool(
+        status == "accepted"
+        and schema_entry.get("mcq_enabled")
+        and not schema_entry.get("open_relation")
+    )
+    return graph_support_eligible, mcq_target_eligible
+
+
 def build_claim_store(triples, focus_keyphrases=None, doc_id=""):
     from .semantic_validation import relation_evidence_support
+    from .provenance import merge_evidence_records, provenance_fields
 
     schema = load_claim_schema()
     merged = {}
@@ -297,6 +348,12 @@ def build_claim_store(triples, focus_keyphrases=None, doc_id=""):
         status, reasons = _claim_status(
             triple, q_score, schema_entry, schema, semantic_result=semantic_result
         )
+        graph_support_eligible, mcq_target_eligible = _claim_eligibility(
+            status,
+            reasons,
+            schema_entry,
+            semantic_result,
+        )
         key = claim_semantic_key(triple)
         if key not in merged:
             claim_id = f"claim_{len(order) + 1:04d}"
@@ -306,6 +363,8 @@ def build_claim_store(triples, focus_keyphrases=None, doc_id=""):
             triple["claim_status"] = status
             triple["questionability_score"] = round(float(q_score), 4)
             triple["claim_reasons"] = list(reasons)
+            triple["graph_support_eligible"] = graph_support_eligible
+            triple["mcq_target_eligible"] = mcq_target_eligible
             merged[key] = Claim(
                 claim_id=claim_id,
                 head_text=triple.get("subject", ""),
@@ -320,18 +379,34 @@ def build_claim_store(triples, focus_keyphrases=None, doc_id=""):
                 reasons=list(reasons),
                 triple=triple,
                 extractor_agreement=sources,
+                graph_support_eligible=graph_support_eligible,
+                mcq_target_eligible=mcq_target_eligible,
             )
             continue
         current = merged[key]
+        combined_evidence_records = merge_evidence_records(
+            current.triple.get("evidence_records", []) or [],
+            triple.get("evidence_records", []) or [],
+        )
         current.evidence.text = current.evidence.text or normalize_space(triple.get("evidence", ""))
         current.score = max(current.score, float(triple.get("score", triple.get("confidence", 0.0)) or 0.0))
         current.confidence = max(current.confidence, float(triple.get("confidence", 0.0) or 0.0))
         current.questionability_score = max(current.questionability_score, float(q_score))
+        current.graph_support_eligible = bool(
+            current.graph_support_eligible or graph_support_eligible
+        )
+        current.mcq_target_eligible = bool(
+            current.mcq_target_eligible or mcq_target_eligible
+        )
         current.extractor_agreement = sorted(set(current.extractor_agreement) | set(str(triple.get("source", "")).split("+")))
         if status == "accepted" and current.status != "accepted":
             current.status = "accepted"
             current.reasons = []
             current.triple = dict(triple)
+        current.triple.update(provenance_fields({
+            **current.triple,
+            "evidence_records": combined_evidence_records,
+        }))
         current.triple["evidence_list"] = list(dict.fromkeys(
             list(current.triple.get("evidence_list", [current.triple.get("evidence", "")]))
             + [triple.get("evidence", "")]
@@ -340,6 +415,8 @@ def build_claim_store(triples, focus_keyphrases=None, doc_id=""):
         current.triple["questionability_score"] = round(float(current.questionability_score), 4)
         current.triple["claim_status"] = current.status
         current.triple["claim_reasons"] = list(current.reasons)
+        current.triple["graph_support_eligible"] = current.graph_support_eligible
+        current.triple["mcq_target_eligible"] = current.mcq_target_eligible
     return [merged[key] for key in order]
 
 
@@ -358,6 +435,24 @@ def accepted_claim_triples(claims):
     return triples
 
 
+def graph_support_claim_triples(claims):
+    """Return grounded graph facts, including support-only non-target relations."""
+    triples = []
+    for claim in claims:
+        if not claim.graph_support_eligible:
+            continue
+        triple = dict(claim.triple)
+        triple["claim_id"] = claim.claim_id
+        triple["claim_status"] = claim.status
+        triple["claim_reasons"] = list(claim.reasons)
+        triple["questionability_score"] = round(float(claim.questionability_score), 4)
+        triple["extractor_agreement"] = list(claim.extractor_agreement)
+        triple["graph_support_eligible"] = True
+        triple["mcq_target_eligible"] = bool(claim.mcq_target_eligible)
+        triples.append(triple)
+    return triples
+
+
 def claim_store_stats(claims):
     counts = {}
     reason_counts = {}
@@ -370,6 +465,16 @@ def claim_store_stats(claims):
         "accepted_claims": counts.get("accepted", 0),
         "uncertain_claims": counts.get("uncertain", 0),
         "rejected_claims": counts.get("rejected", 0),
+        "graph_support_claims": sum(
+            bool(claim.graph_support_eligible) for claim in claims
+        ),
+        "support_only_claims": sum(
+            bool(claim.graph_support_eligible and not claim.mcq_target_eligible)
+            for claim in claims
+        ),
+        "mcq_target_eligible_claims": sum(
+            bool(claim.mcq_target_eligible) for claim in claims
+        ),
         "claim_rejection_reasons": reason_counts,
         "schema_version": load_claim_schema().get("version", ""),
     }

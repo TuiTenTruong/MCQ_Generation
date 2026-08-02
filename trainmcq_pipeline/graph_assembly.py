@@ -4,6 +4,27 @@ from .candidate_generation import generate_link_candidates
 from .candidate_scoring import score_link
 from .candidate_validation import validate_link
 from .pipeline_config import canonical_relation
+from .provenance import merge_evidence_records, provenance_fields
+
+
+def _merge_graph_provenance(target, incoming):
+    combined = merge_evidence_records(
+        target.get("evidence_records", []) or [],
+        incoming.get("evidence_records", []) or [],
+    )
+    target.update(provenance_fields({
+        **target,
+        "evidence_records": combined,
+        "evidence_ids": list(target.get("evidence_ids", []) or [])
+        + list(incoming.get("evidence_ids", []) or []),
+        "document_ids": list(target.get("document_ids", []) or [])
+        + list(incoming.get("document_ids", []) or []),
+        "document_titles": list(target.get("document_titles", []) or [])
+        + list(incoming.get("document_titles", []) or []),
+        "supporting_evidence_ids": list(target.get("supporting_evidence_ids", []) or [])
+        + list(incoming.get("supporting_evidence_ids", []) or []),
+    }))
+    return target
 
 
 def _node_source_reliability(node):
@@ -229,6 +250,12 @@ def _type_from_instance_object(object_text):
         return "PUBLICATION"
     if tokens & {"university", "college", "school", "institute"}:
         return "ORG"
+    if tokens & {"company", "corporation", "firm", "organization", "organisation"}:
+        return "ORG"
+    if tokens & {"centre", "center", "facility", "museum", "stadium", "station", "venue"}:
+        return "FACILITY"
+    if tokens & {"element"}:
+        return "CHEMICAL_ELEMENT"
     return ""
 
 
@@ -349,6 +376,91 @@ def _apply_instance_of_types(nodes, triples):
     return output, {"instance_type_inferred_nodes": updated}
 
 
+def _apply_relation_schema_types(nodes, triples):
+    """Use validated, single-type relation slots to correct noisy NER labels."""
+    from . import graph_builder as gb
+
+    inferable_types = {
+        "BODY_OF_WATER",
+        "EVENT",
+        "FACILITY",
+        "LANGUAGE",
+        "LOCATION",
+        "ORGANIZATION",
+        "PERSON",
+        "PRODUCT",
+        "WORK_OF_ART",
+    }
+    inferred = {}
+    for triple in triples:
+        relation_info = canonical_relation(triple.get("predicate", ""))
+        if not relation_info.get("relation_registered"):
+            continue
+        score = float(triple.get("score", triple.get("confidence", 0.0)) or 0.0)
+        if score < 0.65:
+            continue
+        for side, schema_key in (
+            ("subject", "relation_domain"),
+            ("object", "relation_range"),
+        ):
+            expected = {
+                gb.graph_type_bucket(value)
+                for value in relation_info.get(schema_key, []) or []
+            }
+            if (
+                relation_info.get("canonical_relation") == "instance_of"
+                and side == "object"
+                and "CONCEPT" in expected
+            ):
+                expected = {"CONCEPT"}
+            else:
+                expected &= inferable_types
+            if len(expected) != 1:
+                continue
+            endpoint_key = gb.canonical_phrase(triple.get(side, ""))
+            if not endpoint_key:
+                continue
+            candidate = {
+                "type": next(iter(expected)),
+                "relation": relation_info.get("canonical_relation", triple.get("predicate", "")),
+                "evidence": triple.get("evidence", ""),
+                "score": score,
+            }
+            current = inferred.get(endpoint_key)
+            if current is None or score > current["score"]:
+                inferred[endpoint_key] = candidate
+
+    updated = 0
+    output = []
+    for node in nodes:
+        cloned = dict(node)
+        keys = {
+            gb.canonical_phrase(value)
+            for value in [
+                cloned.get("name", ""),
+                cloned.get("canonical_name", ""),
+                *(cloned.get("aliases", []) or []),
+            ]
+            if gb.normalize_space(value)
+        }
+        candidates = [inferred[key] for key in keys if key in inferred]
+        if candidates:
+            best = max(candidates, key=lambda item: item["score"])
+            previous_type = gb.graph_type_bucket(cloned.get("type", ""))
+            cloned = _add_type_vote(
+                cloned,
+                best["type"],
+                max(3.0, 4.0 * best["score"]),
+                source="validated_relation_schema",
+                relation=best["relation"],
+                evidence=best["evidence"],
+            )
+            if gb.graph_type_bucket(cloned.get("type", "")) != previous_type:
+                updated += 1
+        output.append(cloned)
+    return output, {"relation_schema_type_inferred_nodes": updated}
+
+
 def _apply_equivalence_types(nodes, triples):
     """Propagate strong non-CONCEPT types across alias/apposition relations."""
     from . import graph_builder as gb
@@ -396,6 +508,7 @@ def _apply_triple_node_support(nodes, triples):
     removed_keybert_only = 0
     removed_unsupported_non_entity = 0
     kept_repeated_entities = 0
+    kept_grounded_mentions = 0
     isolated_nodes = []
     output = []
     for node in nodes:
@@ -421,6 +534,9 @@ def _apply_triple_node_support(nodes, triples):
             continue
         elif _is_repeated_important_named_entity(node):
             kept_repeated_entities += 1
+        elif node.get("grounded_mention"):
+            node["isolated_grounded_mention"] = True
+            kept_grounded_mentions += 1
         else:
             removed_unsupported_non_entity += 1
             isolated_nodes.append(_isolated_node_summary(node, "isolated_without_edge_support"))
@@ -429,6 +545,7 @@ def _apply_triple_node_support(nodes, triples):
     return output, {
         "triple_supported_nodes": supported,
         "kept_repeated_important_entities": kept_repeated_entities,
+        "kept_grounded_mentions_without_triples": kept_grounded_mentions,
         "removed_keybert_only_nodes_without_triples": removed_keybert_only,
         "removed_unsupported_non_entity_nodes_without_triples": removed_unsupported_non_entity,
         "isolated_candidate_nodes": isolated_nodes,
@@ -446,6 +563,23 @@ def _combined_object_parts(text):
         for part in gb.re.split(r"\s+\b(?:and|or)\b\s+|,", text, flags=gb.re.IGNORECASE)
     ]
     return {part for part in parts if part}
+
+
+def _is_named_split_endpoint(text):
+    """Keep individual named answers even when a coordinated list also exists."""
+    from . import graph_builder as gb
+
+    text = gb.normalize_space(text)
+    doc = gb.cached_nlp(text)
+    key = gb.canonical_phrase(text)
+    named_labels = {"PERSON", "ORG", "GPE", "LOC", "FAC", "WORK_OF_ART", "PRODUCT", "EVENT"}
+    if any(
+        entity.label_ in named_labels and gb.canonical_phrase(entity.text) == key
+        for entity in doc.ents
+    ):
+        return True
+    lexical = [token for token in doc if not token.is_punct and not token.is_space]
+    return len(lexical) >= 2 and all(token.pos_ == "PROPN" for token in lexical)
 
 
 def _dedup_split_objects_when_combined_exists(triples):
@@ -473,6 +607,9 @@ def _dedup_split_objects_when_combined_exists(triples):
     output = []
     removed = 0
     for triple in triples:
+        if _is_named_split_endpoint(triple.get("object", "")):
+            output.append(triple)
+            continue
         group = (
             gb.canonical_phrase(triple.get("subject", "")),
             gb.predicate_key(gb.normalize_predicate(triple.get("predicate", ""), triple.get("object", ""), triple.get("evidence", ""))),
@@ -571,6 +708,7 @@ def assemble_nodes(candidates, min_score=0.35):
                 "candidate_scores": [],
                 "type_votes": {},
                 "_type_vote_records": {},
+                "grounded_mention": False,
             }
         node = nodes[node_id]
         _add_type_vote(
@@ -592,6 +730,9 @@ def assemble_nodes(candidates, min_score=0.35):
         node["candidate_sources"].add(candidate.source)
         node["source_counts"][candidate.source] = int(node["source_counts"].get(candidate.source, 0)) + 1
         node["candidate_scores"].append(dict(candidate.scores))
+        node["grounded_mention"] = bool(
+            node.get("grounded_mention") or candidate.features.get("grounded_mention")
+        )
         if candidate.sentence and candidate.sentence not in node["contexts"]:
             node["contexts"].append(candidate.sentence)
         if node["type"] == "CONCEPT" and node_type != "CONCEPT":
@@ -608,7 +749,7 @@ def assemble_nodes(candidates, min_score=0.35):
 def assemble_triples(candidates, min_score=0.35):
     """Convert scored triple candidates into deduplicated triple payloads."""
     from . import graph_builder as gb
-    from .pipeline_config import get_relation_registry, relation_entry
+    from .pipeline_config import contextual_relation_entry, get_relation_registry
 
     triples = []
     kept = 0
@@ -633,8 +774,17 @@ def assemble_triples(candidates, min_score=0.35):
                 candidate.evidence,
             )
         predicate_input = candidate.features.get("assembled_predicate", candidate.predicate_text)
-        predicate = gb.normalize_predicate(predicate_input, object_text, candidate.evidence)
-        relation_meta = relation_entry(predicate)
+        observed_predicate = gb.normalize_predicate(
+            predicate_input,
+            object_text,
+            candidate.evidence,
+        )
+        relation_meta = contextual_relation_entry(
+            observed_predicate,
+            object_text=object_text,
+            evidence=candidate.evidence,
+        )
+        predicate = str(relation_meta.get("canonical_id") or "open_relation")
         answer_type_hint = str(candidate.features.get("answer_type_hint", "")).upper()
         literal_value_type = _literal_value_type({
             "predicate": predicate,
@@ -648,15 +798,17 @@ def assemble_triples(candidates, min_score=0.35):
         kept += 1
         triples.append({
             "subject": subject,
+            "subject_type": str(candidate.features.get("subject_type", "")).upper(),
             "predicate": predicate,
-            "canonical_relation": relation_meta.get("canonical_id", predicate),
+            "observed_predicate": observed_predicate,
+            "canonical_relation": predicate,
             "relation_family": relation_meta.get("family", ""),
             "relation_registry_version": relation_registry_version,
             "open_relation": bool(relation_meta.get("open_relation")),
             "object": object_text,
             "literal": bool(literal_value_type),
             "literal_value_type": literal_value_type,
-            "object_type": literal_value_type,
+            "object_type": literal_value_type or str(candidate.features.get("object_type", "")).upper(),
             "evidence": candidate.evidence,
             "confidence": float(candidate.scores.get("raw_confidence", candidate.raw_confidence)),
             "score": float(candidate.final_score),
@@ -909,6 +1061,7 @@ def _add_levi_relation_node(graph, source, target, edge_key, triple, evidence_va
         gb.canonical_phrase(" ".join(evidence_values[:1])),
     ]))
     predicate = triple.get("predicate", "")
+    triple_provenance = provenance_fields(triple)
     if relation_id not in graph:
         graph.add_node(
             relation_id,
@@ -934,6 +1087,7 @@ def _add_levi_relation_node(graph, source, target, edge_key, triple, evidence_va
             contexts=evidence_values,
             candidate_sources=source_values or ["unknown"],
             source_counts={source: 1 for source in (source_values or ["unknown"])},
+            **triple_provenance,
         )
     else:
         node = graph.nodes[relation_id]
@@ -941,6 +1095,7 @@ def _add_levi_relation_node(graph, source, target, edge_key, triple, evidence_va
         node["confidence"] = max(float(node.get("confidence", 0.0)), float(triple.get("confidence", 0.0)))
         node["evidence"] = list(dict.fromkeys(list(node.get("evidence", []) or []) + evidence_values))
         node["contexts"] = list(dict.fromkeys(list(node.get("contexts", []) or []) + evidence_values))
+        _merge_graph_provenance(node, triple_provenance)
 
     in_key = "levi_subject__" + relation_id
     out_key = "levi_object__" + relation_id
@@ -957,6 +1112,7 @@ def _add_levi_relation_node(graph, source, target, edge_key, triple, evidence_va
             score=float(triple.get("score", triple.get("confidence", 0.0))),
             sources=source_values or ["unknown"],
             evidence=evidence_values,
+            **triple_provenance,
         )
     if not graph.has_edge(relation_id, target, key=out_key):
         graph.add_edge(
@@ -971,6 +1127,7 @@ def _add_levi_relation_node(graph, source, target, edge_key, triple, evidence_va
             score=float(triple.get("score", triple.get("confidence", 0.0))),
             sources=source_values or ["unknown"],
             evidence=evidence_values,
+            **triple_provenance,
         )
     return relation_id
 
@@ -982,6 +1139,13 @@ def assemble_graph(nodes, triples, topics=None):
     def ensure_graph_node(node):
         node_id = node["id"]
         if node_id in graph:
+            # Relation-slot typing is applied after the initial node pool has
+            # been copied into the graph.  Synchronize the corrected vote state
+            # without merging the same candidate counts a second time.
+            current = graph.nodes[node_id]
+            for key in ("type", "type_votes", "_type_vote_records"):
+                if key in node:
+                    current[key] = node[key]
             return node_id
         return gb.merge_node(graph, node)
 
@@ -990,13 +1154,16 @@ def assemble_graph(nodes, triples, topics=None):
     graph.graph["schema"] = {
         "graph_type": "claim_first_question_ready_multidigraph",
         "node_levels": ["entity", "topic", "relation", "event"],
-        "claim_store": "accepted_claims_only",
+        "claim_store": "grounded_support_with_target_eligibility",
         "topic_edge": "belongs_to_topic",
         "levi_transform": True,
         "direct_fact_edges_retained_for_mcq": True,
+        "support_only_edges_use_direct_projection": True,
+        "evidence_provenance": "document_sentence_v1",
     }
     nodes, literal_node_stats = _remove_literal_only_nodes(nodes, triples)
     nodes, type_stats = _apply_instance_of_types(nodes, triples)
+    nodes, relation_schema_type_stats = _apply_relation_schema_types(nodes, triples)
     nodes, equivalence_type_stats = _apply_equivalence_types(nodes, triples)
     nodes, support_stats = _apply_triple_node_support(nodes, triples)
     node_pool, link_stats = assemble_linked_nodes(nodes, threshold=gb.ENTITY_LINK_SIM_THRESHOLD)
@@ -1029,11 +1196,40 @@ def assemble_graph(nodes, triples, topics=None):
         node_pool.append(fallback_node)
         return fallback_node
 
+    def apply_relation_slot_type(node, triple, side):
+        relation_info = canonical_relation(triple.get("predicate", ""))
+        schema_key = "relation_domain" if side == "subject" else "relation_range"
+        expected = {
+            gb.graph_type_bucket(value)
+            for value in relation_info.get(schema_key, []) or []
+        }
+        expected -= {"CONCEPT", "ENTITY", "UNKNOWN", "DATE_TIME", "NUMBER"}
+        if len(expected) != 1:
+            return node
+        return _add_type_vote(
+            node,
+            next(iter(expected)),
+            4.0,
+            source="validated_relation_schema_runtime",
+            relation=relation_info.get("canonical_relation", triple.get("predicate", "")),
+            evidence=triple.get("evidence", ""),
+        )
+
     assembled_edges = 0
+    target_eligible_edges = 0
+    support_only_edges = 0
     skipped_self_loops = 0
     levi_relation_nodes = set()
     for triple in triples:
+        mcq_target_eligible = bool(triple.get("mcq_target_eligible", True))
+        canonical_predicate = triple["predicate"]
+        graph_predicate = (
+            canonical_predicate
+            if mcq_target_eligible
+            else triple.get("observed_predicate", "") or canonical_predicate
+        )
         subject_node = resolve_endpoint_node(triple["subject"], triple["evidence"], triple)
+        subject_node = apply_relation_slot_type(subject_node, triple, "subject")
 
         literal_value_type = _literal_value_type(triple)
         if literal_value_type:
@@ -1043,7 +1239,7 @@ def assemble_graph(nodes, triples, topics=None):
             source_values = [value for value in str(triple.get("source", "unknown")).split("+") if value]
             literal_key = (
                 source,
-                gb.canonical_id(triple["predicate"]),
+                gb.canonical_id(graph_predicate),
                 gb.normalize_space(triple.get("object", "")).casefold(),
                 tuple(evidence_values),
             )
@@ -1060,8 +1256,10 @@ def assemble_graph(nodes, triples, topics=None):
                 graph.graph.setdefault("literal_edges", []).append({
                     "source": source,
                     "target": "",
-                    "key": gb.canonical_id(triple["predicate"]),
-                    "predicate": triple["predicate"],
+                    "key": gb.canonical_id(graph_predicate),
+                    "predicate": graph_predicate,
+                    "observed_predicate": triple.get("observed_predicate", triple["predicate"]),
+                    **canonical_relation(canonical_predicate),
                     "subject": triple.get("subject", ""),
                     "object": triple.get("object", ""),
                     "object_type": "DATE_TIME" if literal_value_type in {"DATE_TIME", "FREQUENCY"} else literal_value_type,
@@ -1086,14 +1284,22 @@ def assemble_graph(nodes, triples, topics=None):
                     "claim_status": triple.get("claim_status", ""),
                     "questionability_score": triple.get("questionability_score", triple.get("score", triple["confidence"])),
                     "claim_reasons": list(triple.get("claim_reasons", []) or []),
+                    "graph_support_eligible": bool(triple.get("graph_support_eligible", True)),
+                    "mcq_target_eligible": mcq_target_eligible,
                     "literal": True,
                     "edge_role": "literal",
                     "graph_level": "entity_to_literal",
+                    **provenance_fields(triple),
                 })
                 assembled_edges += 1
+                if mcq_target_eligible:
+                    target_eligible_edges += 1
+                else:
+                    support_only_edges += 1
             continue
 
         object_node = resolve_endpoint_node(triple["object"], triple["evidence"], triple)
+        object_node = apply_relation_slot_type(object_node, triple, "object")
 
         if gb.normalize_predicate(triple.get("predicate", ""), triple.get("object", ""), triple.get("evidence", "")) == "instance_of":
             inferred_type = _type_from_instance_object(triple.get("object", ""))
@@ -1113,7 +1319,7 @@ def assemble_graph(nodes, triples, topics=None):
             skipped_self_loops += 1
             continue
 
-        edge_key = gb.canonical_id(triple["predicate"])
+        edge_key = gb.canonical_id(graph_predicate)
         evidence_values = list(triple.get("evidence_list", [triple["evidence"]]))
         evidence_values = [value for value in evidence_values if value]
         source_values = [value for value in str(triple.get("source", "unknown")).split("+") if value]
@@ -1132,6 +1338,12 @@ def assemble_graph(nodes, triples, topics=None):
                 edge["predicate_lemma"] = triple.get("predicate_lemma", "")
             if not edge.get("predicate_surface"):
                 edge["predicate_surface"] = triple.get("predicate_surface", "")
+            observed = triple.get("observed_predicate", triple["predicate"])
+            edge["observed_predicates"] = list(dict.fromkeys(
+                list(edge.get("observed_predicates", []) or [])
+                + [value for value in [edge.get("observed_predicate", ""), observed] if value]
+            ))
+            edge["observed_predicate"] = edge["observed_predicates"][0]
             if not edge.get("relation_grounding"):
                 edge["relation_grounding"] = triple.get("relation_grounding", {})
             if triple.get("modal_source") and not edge.get("modal_source"):
@@ -1146,17 +1358,27 @@ def assemble_graph(nodes, triples, topics=None):
                 float(triple.get("questionability_score", triple.get("score", triple["confidence"])) or 0.0),
             )
             edge["claim_reasons"] = list(dict.fromkeys(list(edge.get("claim_reasons", []) or []) + list(triple.get("claim_reasons", []) or [])))
+            edge["graph_support_eligible"] = bool(
+                edge.get("graph_support_eligible", True)
+                or triple.get("graph_support_eligible", True)
+            )
+            edge["mcq_target_eligible"] = bool(
+                edge.get("mcq_target_eligible", False) or mcq_target_eligible
+            )
             edge.setdefault("edge_role", "fact_relation")
             edge.setdefault("graph_level", "entity_to_entity")
             edge.setdefault("graph_projection", "direct_compat")
-            edge.update(canonical_relation(triple["predicate"]))
+            edge.update(canonical_relation(canonical_predicate))
+            _merge_graph_provenance(edge, triple)
         else:
             graph.add_edge(
                 source,
                 target,
                 key=edge_key,
-                predicate=triple["predicate"],
-                **canonical_relation(triple["predicate"]),
+                predicate=graph_predicate,
+                observed_predicate=triple.get("observed_predicate", triple["predicate"]),
+                observed_predicates=[triple.get("observed_predicate", triple["predicate"])],
+                **canonical_relation(canonical_predicate),
                 subject=triple.get("subject", ""),
                 object=triple.get("object", ""),
                 weight=1,
@@ -1179,22 +1401,42 @@ def assemble_graph(nodes, triples, topics=None):
                 claim_status=triple.get("claim_status", ""),
                 questionability_score=triple.get("questionability_score", triple.get("score", triple["confidence"])),
                 claim_reasons=list(triple.get("claim_reasons", []) or []),
+                graph_support_eligible=bool(triple.get("graph_support_eligible", True)),
+                mcq_target_eligible=mcq_target_eligible,
                 edge_role="fact_relation",
                 graph_level="entity_to_entity",
                 graph_projection="direct_compat",
+                **provenance_fields(triple),
             )
-        levi_relation_nodes.add(_add_levi_relation_node(graph, source, target, edge_key, triple, evidence_values, source_values))
+        if mcq_target_eligible:
+            levi_relation_nodes.add(
+                _add_levi_relation_node(
+                    graph,
+                    source,
+                    target,
+                    edge_key,
+                    triple,
+                    evidence_values,
+                    source_values,
+                )
+            )
+            target_eligible_edges += 1
+        else:
+            support_only_edges += 1
         assembled_edges += 1
 
     topic_stats = _add_topic_layer(graph, node_pool, topics or [])
     stats = dict(literal_node_stats)
     stats.update(type_stats)
+    stats.update(relation_schema_type_stats)
     stats.update(equivalence_type_stats)
     stats.update(support_stats)
     stats.update(link_stats)
     stats.update(topic_stats)
     stats.update({
         "assembled_edges": assembled_edges,
+        "target_eligible_edges": target_eligible_edges,
+        "support_only_edges": support_only_edges,
         "levi_relation_nodes": len(levi_relation_nodes),
         "skipped_self_loop_edges": skipped_self_loops,
         "final_nodes": graph.number_of_nodes(),

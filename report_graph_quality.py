@@ -61,6 +61,29 @@ def _relation_head(relation: str) -> str:
     return str(relation or "").split("_")[0].strip().casefold()
 
 
+def _verified_compositional_target(row, canonical_relation) -> bool:
+    """Accept a path target only when every constituent edge is audited."""
+
+    metadata = row.get("validator_metadata", {}) or {}
+    final_provenance = ((metadata.get("provenance", {}) or {}).get("final", {}) or {})
+    relations = [
+        str(value or "").strip()
+        for value in row.get("reasoning_relations", []) or []
+        if str(value or "").strip()
+    ]
+    return bool(
+        row.get("compositional_query")
+        and len(relations) >= 2
+        and metadata.get("relation_source") == "graph_path_composition"
+        and metadata.get("relation_provenance") == "evidence_only"
+        and int(metadata.get("supporting_edge_count", 0) or 0) >= 2
+        and metadata.get("supporting_provenance_complete") is True
+        and metadata.get("question_plan_valid") is True
+        and final_provenance.get("supporting_subgraph_connected") is True
+        and all(canonical_relation(value).get("mcq_enabled") for value in relations)
+    )
+
+
 def measure_sft(shard_dir: Path) -> dict:
     rows = list(_iter_jsonl(shard_dir / "question_sft_training.jsonl"))
     if not rows:
@@ -70,8 +93,13 @@ def measure_sft(shard_dir: Path) -> dict:
     question_derived = 0
     relation_sources = collections.Counter()
     relation_provenance = collections.Counter()
-    oracle_repaired = 0
     raw_nonclean = 0
+    question_derived_edges = 0
+    disconnected_subgraphs = 0
+    incomplete_evidence = 0
+    incomplete_title_coverage = 0
+    multi_evidence_rows = 0
+    dynamic_evidence_rows = 0
     relations = collections.Counter()
 
     for row in rows:
@@ -82,9 +110,11 @@ def measure_sft(shard_dir: Path) -> dict:
             leak_hits += 1
 
         metadata = row.get("validator_metadata", {}) or {}
+        disconnected_subgraphs += metadata.get("supporting_subgraph_connected") is False
+        incomplete_evidence += metadata.get("supporting_evidence_complete") is False
+        incomplete_title_coverage += metadata.get("supporting_title_coverage_complete") is False
+        multi_evidence_rows += len(row.get("masked_evidence", []) or []) > 1
         provenance = metadata.get("provenance", {}) or {}
-        if provenance.get("oracle_repaired"):
-            oracle_repaired += 1
         raw_status = str((provenance.get("raw") or {}).get("status") or "")
         if raw_status and raw_status != "aligned":
             raw_nonclean += 1
@@ -93,18 +123,43 @@ def measure_sft(shard_dir: Path) -> dict:
         relation_sources[source or "unrecorded"] += 1
         origin = str(metadata.get("relation_provenance") or "")
         relation_provenance[origin or "unrecorded"] += 1
+        dynamic_evidence_rows += bool(
+            metadata.get("dynamic_evidence_relation")
+            or (
+                source == "raw_evidence_frame_projection"
+                and origin == "evidence_only"
+            )
+        )
         if origin == "question_derived" or source in QUESTION_DERIVED_SOURCES:
             question_derived += 1
+        for edge in metadata.get("supporting_edge_provenance", []) or []:
+            if edge.get("question_derived"):
+                question_derived_edges += 1
 
     total = len(rows)
     hapax = sum(1 for count in relations.values() if count == 1)
     try:
         from trainmcq_pipeline.pipeline_config import canonical_relation
 
-        unregistered = sum(
-            count for relation, count in relations.items()
-            if relation and not canonical_relation(relation)["mcq_enabled"]
-        )
+        unregistered = 0
+        for row in rows:
+            relation = str(row.get("target_relation") or "")
+            metadata = row.get("validator_metadata", {}) or {}
+            verified_dynamic = bool(
+                metadata.get("dynamic_evidence_relation")
+                or (
+                    metadata.get("relation_source") == "raw_evidence_frame_projection"
+                    and metadata.get("relation_provenance") == "evidence_only"
+                )
+            )
+            verified_composition = _verified_compositional_target(row, canonical_relation)
+            if (
+                relation
+                and not canonical_relation(relation)["mcq_enabled"]
+                and not verified_dynamic
+                and not verified_composition
+            ):
+                unregistered += 1
         unregistered_rate = round(unregistered / total, 4)
     except Exception:
         unregistered_rate = None
@@ -113,8 +168,14 @@ def measure_sft(shard_dir: Path) -> dict:
         "relation_in_question_rate": round(leak_hits / total, 4),
         "question_derived_rate": round(question_derived / total, 4),
         "unregistered_target_relation_rate": unregistered_rate,
-        "oracle_repaired_rate": round(oracle_repaired / total, 4),
+        "dynamic_evidence_sft_count": dynamic_evidence_rows,
+        "dynamic_evidence_sft_rate": round(dynamic_evidence_rows / total, 4),
         "raw_nonclean_sft_rate": round(raw_nonclean / total, 4),
+        "sft_question_derived_edge_count": question_derived_edges,
+        "disconnected_sft_subgraph_rate": round(disconnected_subgraphs / total, 4),
+        "incomplete_sft_evidence_rate": round(incomplete_evidence / total, 4),
+        "incomplete_sft_title_coverage_rate": round(incomplete_title_coverage / total, 4),
+        "multi_evidence_sft_rate": round(multi_evidence_rows / total, 4),
         "distinct_target_relations": len(relations),
         "target_relation_hapax_rate": round(hapax / max(len(relations), 1), 4),
         "relation_source_counts": dict(relation_sources.most_common(12)),
@@ -124,14 +185,17 @@ def measure_sft(shard_dir: Path) -> dict:
 
 def measure_graphs(shard_dir: Path) -> dict:
     fact = collections.Counter()
+    observed_fact = collections.Counter()
     edge_roles = collections.Counter()
     source_families = collections.Counter()
     config_versions = collections.Counter()
     registry_versions = collections.Counter()
     graphs = 0
     topic_index_graphs = 0
+    target_eligible_edges = 0
+    support_only_edges = 0
 
-    for record in _iter_jsonl(shard_dir / "qa_oracle_graphs.jsonl"):
+    for record in _iter_jsonl(shard_dir / "raw_graphs.jsonl"):
         graph = record.get("graph", {}) or {}
         graphs += 1
         schema = graph.get("schema", {}) or {}
@@ -144,7 +208,25 @@ def measure_graphs(shard_dir: Path) -> dict:
             role = edge.get("edge_role", "")
             edge_roles[role] += 1
             if role == "fact_relation":
-                fact[str(edge.get("predicate", "")).strip()] += 1
+                if edge.get("mcq_target_eligible") is False:
+                    support_only_edges += 1
+                else:
+                    target_eligible_edges += 1
+                observed = str(
+                    edge.get("observed_predicate")
+                    or edge.get("predicate")
+                    or ""
+                ).strip()
+                observed_fact[observed] += 1
+                relation = str(edge.get("canonical_relation") or "").strip()
+                if not relation:
+                    try:
+                        from trainmcq_pipeline.pipeline_config import canonical_relation
+
+                        relation = canonical_relation(observed)["canonical_relation"]
+                    except Exception:
+                        relation = observed
+                fact[relation] += 1
 
         for node in graph.get("nodes", []) or []:
             for score in node.get("candidate_scores", []) or []:
@@ -163,23 +245,26 @@ def measure_graphs(shard_dir: Path) -> dict:
     try:
         from trainmcq_pipeline.pipeline_config import canonical_relation
 
-        eligible = sum(
-            count for pred, count in fact.items() if canonical_relation(pred)["mcq_enabled"]
-        )
-        registered = sum(
-            count for pred, count in fact.items() if canonical_relation(pred)["relation_registered"]
-        )
+        eligible = sum(count for pred, count in fact.items() if canonical_relation(pred)["mcq_enabled"])
+        registered = sum(count for pred, count in fact.items() if canonical_relation(pred)["relation_registered"])
+        open_edges = sum(count for pred, count in fact.items() if canonical_relation(pred)["canonical_relation"] == "open_relation")
         registry_metrics = {
             "mcq_eligible_edge_rate": round(eligible / max(total_fact, 1), 4),
             "registered_predicate_rate": round(registered / max(total_fact, 1), 4),
+            "canonical_registry_coverage": round(registered / max(total_fact, 1), 4),
+            "open_relation_edge_rate": round(open_edges / max(total_fact, 1), 4),
         }
     except Exception as error:  # registry unavailable -> report, do not crash
         registry_metrics = {"registry_error": str(error)}
 
-    bare = sum(count for pred, count in fact.items() if pred.casefold() in BARE_PREPOSITIONS)
+    bare = sum(
+        count for pred, count in observed_fact.items()
+        if pred.casefold().replace(" ", "_") in BARE_PREPOSITIONS
+    )
     shallow = sum(count for pred, count in fact.items() if pred.casefold() in SHALLOW_PREDICATES)
     top100 = sum(count for _, count in fact.most_common(100))
     hapax = sum(1 for count in fact.values() if count == 1)
+    observed_hapax = sum(1 for count in observed_fact.values() if count == 1)
 
     # space vs underscore duplication
     buckets = collections.defaultdict(dict)
@@ -194,9 +279,18 @@ def measure_graphs(shard_dir: Path) -> dict:
         "config_version": config_versions.most_common(1)[0][0] if config_versions else "",
         "relation_registry_version": registry_versions.most_common(1)[0][0] if registry_versions else "",
         "fact_edges": total_fact,
+        "mcq_target_eligible_edges": target_eligible_edges,
+        "support_only_edges": support_only_edges,
+        "mcq_target_eligible_edge_rate": round(target_eligible_edges / max(total_fact, 1), 4),
+        "support_only_edge_rate": round(support_only_edges / max(total_fact, 1), 4),
         "total_edges": total_edges,
         "distinct_predicates": len(fact),
+        "distinct_canonical_relations": len(fact),
+        "distinct_observed_predicates": len(observed_fact),
         "predicate_hapax_rate": round(hapax / max(len(fact), 1), 4),
+        "canonical_relation_hapax_rate": round(hapax / max(len(fact), 1), 4),
+        "observed_predicate_hapax_rate": round(observed_hapax / max(len(observed_fact), 1), 4),
+        "observed_to_canonical_compression": round(len(observed_fact) / max(len(fact), 1), 4),
         "top100_predicate_coverage": round(top100 / max(total_fact, 1), 4),
         "bare_preposition_rate": round(bare / max(total_fact, 1), 4),
         "shallow_predicate_rate": round(shallow / max(total_fact, 1), 4),
@@ -233,17 +327,83 @@ def measure_difficulty(shard_dir: Path) -> dict:
     }
 
 
+def measure_runtime(shard_dir: Path) -> dict:
+    metrics_path = shard_dir / "question_training_metrics.json"
+    if not metrics_path.is_file():
+        return {}
+    payload = json.loads(metrics_path.read_text(encoding="utf-8"))
+    runtime_manifests = payload.get("runtime_manifests", []) or []
+    preprocess_manifests = payload.get("preprocess_manifests", []) or []
+    backend_counts = collections.Counter()
+    fallback_manifests = 0
+    for manifest in runtime_manifests:
+        if manifest.get("runtime_fallbacks"):
+            fallback_manifests += 1
+        for name, info in (manifest.get("runtime_backends", {}) or {}).items():
+            backend_counts[f"{name}:{info.get('backend', 'unknown')}"] += 1
+    coref_backends = collections.Counter(
+        str(manifest.get("coref_backend") or "unknown")
+        for manifest in preprocess_manifests
+    )
+    coref_fallbacks = sum(
+        count
+        for backend, count in coref_backends.items()
+        if not backend.startswith("fastcoref/")
+    )
+    training_graph_contracts = list(
+        payload.get("training_graph_contracts", []) or []
+    )
+    return {
+        "runtime_manifest_count": len(runtime_manifests),
+        "runtime_fallback_manifest_count": fallback_manifests,
+        "preprocess_manifest_count": len(preprocess_manifests),
+        "coref_fallback_manifest_count": coref_fallbacks,
+        "runtime_backend_counts": dict(backend_counts),
+        "coref_backend_counts": dict(coref_backends),
+        "training_graph_contracts": training_graph_contracts,
+        "strict_raw_inference_contract_valid": int(
+            training_graph_contracts == ["raw_inference_graph_v1"]
+        ),
+        "gold_answer_graph_in_strict_input": bool(
+            payload.get("gold_answer_graph_in_strict_input", False)
+        ),
+        "qa_total": int(payload.get("qa_total", 0) or 0),
+        "raw_alignment_rate": float(payload.get("raw_alignment_rate", 0.0) or 0.0),
+        "sft_eligible_count": int(payload.get("sft_eligible_count", 0) or 0),
+        "sft_eligibility_rate": float(payload.get("sft_eligibility_rate", 0.0) or 0.0),
+        "source_config_manifest_count": payload.get("source_config_manifest_count"),
+        "source_config_missing_count": payload.get("source_config_missing_count"),
+        "source_config_mismatch_count": payload.get("source_config_mismatch_count"),
+        "source_config_matches_export": payload.get("source_config_matches_export"),
+        "export_config_manifest": payload.get("export_config_manifest", {}),
+    }
+
+
 # Gate metrics, measured directly rather than by proxy.
 TARGETS = {
+    "runtime_manifest_count": (">=", 1),
+    "preprocess_manifest_count": (">=", 1),
+    "runtime_fallback_manifest_count": ("<=", 0),
+    "coref_fallback_manifest_count": ("<=", 0),
+    "source_config_missing_count": ("<=", 0),
+    "source_config_mismatch_count": ("<=", 0),
+    "strict_raw_inference_contract_valid": (">=", 1),
+    "gold_answer_graph_in_strict_input": ("<=", False),
+    "raw_alignment_rate": (">=", 0.85),
+    "sft_eligibility_rate": (">=", 0.85),
     # No SFT row may carry a relation mined out of the gold question.
     "question_derived_rate": ("<=", 0.0),
-    # Every fact edge kept as a question target must be in the closed vocabulary.
+    # Open relations are permitted only through the audited evidence-frame path;
+    # all other SFT targets must remain in the closed vocabulary.
     "unregistered_target_relation_rate": ("<=", 0.0),
     "bare_preposition_rate": ("<=", 0.0),
     "space_underscore_collision_rate": ("<=", 0.0),
     "unknown_source_family_rate": ("<=", 0.05),
-    "oracle_repaired_rate": ("<=", 0.0),
     "raw_nonclean_sft_rate": ("<=", 0.0),
+    "sft_question_derived_edge_count": ("<=", 0),
+    "disconnected_sft_subgraph_rate": ("<=", 0.0),
+    "incomplete_sft_evidence_rate": ("<=", 0.0),
+    "incomplete_sft_title_coverage_rate": ("<=", 0.0),
 }
 
 # Reported but not gated.  relation_in_question_rate was the leakage proxy used
@@ -255,6 +415,9 @@ DIAGNOSTIC_ONLY = {
     "relation_in_question_rate",
     "top100_predicate_coverage",
     "mcq_eligible_edge_rate",
+    "canonical_registry_coverage",
+    "open_relation_edge_rate",
+    "observed_to_canonical_compression",
 }
 
 
@@ -284,18 +447,36 @@ def main() -> int:
     metrics.update(measure_sft(shard_dir))
     metrics.update(measure_graphs(shard_dir))
     metrics.update(measure_difficulty(shard_dir))
+    metrics.update(measure_runtime(shard_dir))
 
     print(f"=== graph quality: {shard_dir} ===")
     for key in (
         "graphs", "sft_rows", "config_version", "relation_registry_version",
-        "fact_edges", "distinct_predicates", "predicate_hapax_rate",
+        "runtime_manifest_count", "runtime_fallback_manifest_count",
+        "preprocess_manifest_count", "coref_fallback_manifest_count",
+        "source_config_manifest_count", "source_config_missing_count",
+        "source_config_mismatch_count", "source_config_matches_export",
+        "training_graph_contracts", "strict_raw_inference_contract_valid",
+        "gold_answer_graph_in_strict_input",
+        "qa_total", "raw_alignment_rate", "sft_eligible_count",
+        "sft_eligibility_rate",
+        "fact_edges", "distinct_predicates", "distinct_canonical_relations",
+        "mcq_target_eligible_edges", "support_only_edges",
+        "mcq_target_eligible_edge_rate", "support_only_edge_rate",
+        "distinct_observed_predicates", "predicate_hapax_rate",
+        "canonical_relation_hapax_rate", "observed_predicate_hapax_rate",
+        "observed_to_canonical_compression",
         "mcq_eligible_edge_rate", "registered_predicate_rate",
+        "canonical_registry_coverage", "open_relation_edge_rate",
         "top100_predicate_coverage", "bare_preposition_rate", "shallow_predicate_rate",
         "space_underscore_collision_clusters", "space_underscore_collision_rate",
         "topic_membership_edge_rate", "unknown_source_family_rate",
         "relation_in_question_rate", "question_derived_rate",
-        "unregistered_target_relation_rate", "oracle_repaired_rate",
-        "raw_nonclean_sft_rate",
+        "unregistered_target_relation_rate", "dynamic_evidence_sft_count",
+        "dynamic_evidence_sft_rate", "raw_nonclean_sft_rate",
+        "sft_question_derived_edge_count",
+        "disconnected_sft_subgraph_rate", "incomplete_sft_evidence_rate",
+        "incomplete_sft_title_coverage_rate", "multi_evidence_sft_rate",
         "distinct_target_relations", "target_relation_hapax_rate",
     ):
         if key in metrics:
@@ -306,6 +487,8 @@ def main() -> int:
     print("  single_hop_share_by_difficulty  ", metrics.get("single_hop_share_by_difficulty"))
     print("  edge_role_counts                ", metrics.get("edge_role_counts"))
     print("  relation_provenance_counts      ", metrics.get("relation_provenance_counts"))
+    print("  runtime_backend_counts          ", metrics.get("runtime_backend_counts"))
+    print("  coref_backend_counts            ", metrics.get("coref_backend_counts"))
 
     print("\n=== acceptance gate ===")
     failed = 0

@@ -1,0 +1,8 @@
+fastcoref
+huggingface-hub
+keybert
+networkx
+nltk
+pyyaml
+sentence-transformers
+spacy

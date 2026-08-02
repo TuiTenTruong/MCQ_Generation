@@ -1,11 +1,33 @@
 ﻿from .runtime import nx, os, re, torch, keyword_model, embedding_model, nlp, wn, util, select_torch_device
+from functools import lru_cache
+
 from .preprocess import normalize_space, canonical_id, clean_text, is_deictic_nominal_mention
 from .text_utils import GENERIC_CONCEPTS, PHRASE_STRIP_CHARS
 
 
+@lru_cache(maxsize=8192)
+def _cached_nlp(normalized_text):
+    return nlp(normalized_text)
+
+
+def cached_nlp(text):
+    """Parse repeated phrases once within a context pipeline run."""
+    return _cached_nlp(normalize_space(text))
+
+
+def clear_text_analysis_cache():
+    """Bound spaCy/model-derived caches to the current context."""
+    _cached_nlp.cache_clear()
+    canonical_phrase.cache_clear()
+    _predicate_lemma_text.cache_clear()
+    normalize_predicate.cache_clear()
+    focus_tokens.cache_clear()
+
+
+@lru_cache(maxsize=16384)
 def canonical_phrase(text):
     """Chuẩn hóa cụm từ về dạng lemma gọn để so khớp ổn định."""
-    doc = nlp(normalize_space(text))
+    doc = cached_nlp(text)
     lemmas = [t.lemma_.lower() for t in doc if not t.is_punct and not (t.is_stop and t.pos_ == "DET")]
     return normalize_space(" ".join(lemmas)) or normalize_space(text).lower()
 
@@ -211,7 +233,7 @@ def content_tokens(doc):
 
 def is_pronominal_or_deictic_phrase(text):
     """Kiểm tra xem cụm từ chỉ gồm đại từ hoặc từ chỉ định hay không."""
-    doc = nlp(normalize_space(text))
+    doc = cached_nlp(text)
     if len(doc) == 0:
         return True
     lexical = [t for t in doc if not t.is_punct and not t.is_space]
@@ -223,7 +245,7 @@ def has_strong_modifier(head):
 
 def starts_with_unsupported_function_word(text):
     """Phát hiện cụm từ mở đầu bằng từ chức năng nhưng thiếu nội dung thực."""
-    doc = nlp(normalize_space(text))
+    doc = cached_nlp(text)
     if len(doc) == 0:
         return False
     first = doc[0]
@@ -244,7 +266,7 @@ def noun_head_specificity(head):
 
 def is_vague_noun_phrase(text):
     """Đánh giá cụm danh từ có quá chung chung hay không."""
-    doc = nlp(normalize_space(text))
+    doc = cached_nlp(text)
     chunks = list(doc.noun_chunks)
     span = chunks[0] if len(chunks) == 1 else doc[:]
     head = span.root if len(span) else None
@@ -256,7 +278,7 @@ def is_vague_noun_phrase(text):
 
 def has_trailing_function_word(text):
     """Kiểm tra cụm từ có kết thúc bằng từ chức năng hay không."""
-    doc = nlp(normalize_space(text))
+    doc = cached_nlp(text)
     lexical = [t for t in doc if not t.is_punct and not t.is_space]
     return bool(lexical and lexical[-1].pos_ in {"ADP", "DET", "CCONJ", "SCONJ"})
 
@@ -268,7 +290,7 @@ def node_quality_score(text, keybert_score=None, node_type=None):
         return 0.0
     if node_type in {"PERSON", "ORG", "GPE", "LOC", "LOCATION", "DATE", "TIME", "DATE_TIME", "FAC", "PRODUCT", "EVENT", "NEWSPAPER", "MAGAZINE", "JOURNAL", "YEARBOOK", "PUBLICATION"}:
         return 1.0
-    doc = nlp(text)
+    doc = cached_nlp(text)
     content = content_tokens(doc)
     content_len = len(content)
     score = 1.0
@@ -403,6 +425,15 @@ def normalize_spacy_entity_label(text, label, context=""):
     repaired_work = work_of_art_type_from_context(text, context)
     if repaired_work and label in {"PERSON", "NORP", "FAC", "GPE", "LOC", "LOCATION", "ORG", "WORK_OF_ART", "CONCEPT", "PRODUCT"}:
         return repaired_work
+    # spaCy sometimes expands the CARDINAL entity ``Fifty`` across a complete
+    # noun phrase such as ``Fifty Shades of Grey publishing rights``.  A rights
+    # or property phrase is an entity/concept, never a numeric answer.
+    if label in {"CARDINAL", "ORDINAL", "QUANTITY", "PERCENT"} and re.search(
+        r"\b(?:copyrights?|publishing\s+rights?|rights?|property)\b",
+        normalize_space(text),
+        flags=re.IGNORECASE,
+    ):
+        return "CONCEPT"
     if label in {"CONCEPT", "ORG", "NORP"} and re.fullmatch(
         r"(?:artist|architect|author|designer|creator)\s+[A-Z][A-Za-z'-]+(?:\s+[A-Z][A-Za-z'-]+){0,3}",
         normalize_space(text),
@@ -445,11 +476,11 @@ def align_span_to_evidence(span, evidence, fuzzy_threshold=0.82):
 
     span_key = canonical_phrase(span)
     span_compact = compact_match_key(span)
-    doc = nlp(evidence)
+    doc = cached_nlp(evidence)
     candidates = [ent.text for ent in doc.ents] + [chunk.text for chunk in doc.noun_chunks]
 
     tokens = [token.text for token in doc if not token.is_space]
-    span_len = max(1, len([t for t in nlp(span) if not t.is_space]))
+    span_len = max(1, len([t for t in cached_nlp(span) if not t.is_space]))
     for window in range(max(1, span_len - 1), min(len(tokens), span_len + 2) + 1):
         for idx in range(0, len(tokens) - window + 1):
             candidates.append(" ".join(tokens[idx:idx + window]))
@@ -486,13 +517,13 @@ def detect_phrase_type(phrase, sentence_doc):
 
 def has_content_verb(text):
     """Kiểm tra chuỗi có chứa động từ hoặc trợ động từ mang nội dung hay không."""
-    doc = nlp(normalize_space(text))
+    doc = cached_nlp(text)
     return any(t.pos_ in {"VERB", "AUX"} for t in doc if not t.is_stop and not t.is_punct)
 
 
 def has_clause_like_content_verb(text):
     """Reject full clauses while keeping noun phrases with participial modifiers."""
-    doc = nlp(normalize_space(text))
+    doc = cached_nlp(text)
     content = content_tokens(doc)
     verbs = [t for t in content if t.pos_ in {"VERB", "AUX"}]
     if not verbs:
@@ -516,7 +547,7 @@ def is_good_keyword_phrase(phrase):
     phrase = normalize_space(phrase)
     if not phrase:
         return False
-    doc = nlp(phrase)
+    doc = cached_nlp(phrase)
     content = content_tokens(doc)
     if not content:
         return False
@@ -600,7 +631,7 @@ def _legacy_extract_nodes_mixed_phase(segments, keyword_limit=6, min_score=0.32)
             node["type"] = node_type
 
     for sentence in segments:
-        doc = nlp(sentence)
+        doc = cached_nlp(sentence)
         for ent in doc.ents:
             if not has_content_verb(ent.text):
                 add_node(ent.text, normalize_spacy_entity_label(ent.text, ent.label_, sentence), 1.0, sentence)
@@ -621,7 +652,7 @@ def _legacy_extract_nodes_mixed_phase(segments, keyword_limit=6, min_score=0.32)
             if not is_good_keyword_phrase(phrase):
                 continue
             if len(phrase.split()) == 1 and phrase.casefold() not in noun_chunks:
-                if nlp(phrase)[0].pos_ not in {"NOUN", "PROPN"}:
+                if cached_nlp(phrase)[0].pos_ not in {"NOUN", "PROPN"}:
                     continue
             add_node(phrase, detect_phrase_type(phrase, doc), score, sentence)
 
@@ -671,7 +702,11 @@ def extract_nodes(segments, triples=None, keyword_limit=6, min_score=0.32):
     _merge_candidate_pipeline_stats(
         generated_nodes=len(candidates),
         generated_node_sources=source_counts,
-        node_generation_mode="triple_endpoint" if triples is not None else "repeated_named_entity_only",
+        node_generation_mode=(
+            "triple_endpoint_plus_grounded_mentions"
+            if triples is not None
+            else "grounded_mentions"
+        ),
         validated_nodes=sum(1 for candidate in validated if candidate.valid),
         rejected_nodes=sum(1 for candidate in validated if not candidate.valid),
         node_rejection_reasons=_count_candidate_reasons(validated),
@@ -698,7 +733,7 @@ def clean_span_for_answer(token, min_quality=0.25):
     if not span:
         return None
 
-    doc = nlp(span)
+    doc = cached_nlp(span)
     content = content_tokens(doc)
     has_nominal = any(t.pos_ in {"NOUN", "PROPN", "NUM", "ADJ"} for t in content)
     if node_quality_score(span) < min_quality and not (has_nominal and len(content) >= 2):
@@ -776,7 +811,7 @@ def is_temporal_phrase(text):
     text = normalize_space(text)
     if not text:
         return False
-    doc = nlp(text)
+    doc = cached_nlp(text)
     if any(token.ent_type_ in {"DATE", "TIME"} for token in doc):
         return True
     lowered = text.casefold()
@@ -785,9 +820,10 @@ def is_temporal_phrase(text):
     return bool(re.search(r"\b(?:18|19|20)\d{2}\b", lowered))
 
 
+@lru_cache(maxsize=4096)
 def _predicate_lemma_text(predicate):
     predicate = normalize_space(str(predicate or "")).casefold().replace("_", " ")
-    doc = nlp(predicate)
+    doc = cached_nlp(predicate)
     lemmas = [
         token.lemma_.casefold()
         for token in doc
@@ -796,11 +832,21 @@ def _predicate_lemma_text(predicate):
     return normalize_space(" ".join(lemmas)) or predicate
 
 
+@lru_cache(maxsize=32768)
 def normalize_predicate(predicate, object_text="", evidence=""):
     """Normalize relation labels before scoring and deduplication."""
     predicate = normalize_space(str(predicate or "")).casefold()
     if not predicate:
         return ""
+    # ``found`` is an irregular past form of *find*, while ``founded`` is the
+    # establishment relation.  The generic lemmatizer collapses both to
+    # ``find`` in some parser contexts, so resolve the unambiguous relational
+    # surface before lemmatization.
+    predicate_surface = predicate.replace("_", " ")
+    if predicate_surface in {"founded by", "established by", "co founded by", "co-founded by"}:
+        return "founded_by"
+    if predicate_surface in {"founded in", "established in", "formed in"}:
+        return "founded_in"
     if predicate.startswith("does_not_"):
         return predicate.replace(" ", "_")
     if predicate.startswith("attributed_"):
@@ -810,6 +856,23 @@ def normalize_predicate(predicate, object_text="", evidence=""):
 
     base = _predicate_lemma_text(predicate)
     object_canonical = canonical_phrase(object_text)
+
+    if base in {"join", "joins", "joined"}:
+        from .pipeline_config import contextual_relation_entry
+
+        contextual = contextual_relation_entry(
+            base,
+            object_text=object_text,
+            evidence=evidence,
+        )
+        if contextual.get("contextual_mapping"):
+            return contextual["canonical_id"]
+    if base in {"compose in", "composed in", "put together in", "composed_in"}:
+        return "composed_in_language"
+    if base in {"operate", "operates"}:
+        return "operates"
+    if base in {"operate by", "operated by"}:
+        return "operated_by"
 
     if base in ATTRIBUTION_PREDICATES:
         return base
@@ -917,10 +980,8 @@ def normalize_predicate(predicate, object_text="", evidence=""):
         return "event_period"
     if base in {"win in", "won in", "won_in"}:
         return "won_in"
-    if base in {"compose in", "composed in", "put together in", "composed_in"}:
-        return "composed_in"
     if base in {"feature", "featured"}:
-        return "featured"
+        return "features"
     if base in {"cover on", "covered on", "covered_on"}:
         return "covered_on"
     if base in {"commercial free end by", "commercial free ended by", "commercial_free_ended_by"}:
@@ -1066,7 +1127,7 @@ def is_suspicious_subject_span(text):
     # span only when the parser confirms that its final lexical token is a
     # finite verb accidentally absorbed into the subject (for example,
     # "the process produces").
-    lexical = [token for token in nlp(text) if not token.is_punct and not token.is_space]
+    lexical = [token for token in cached_nlp(text) if not token.is_punct and not token.is_space]
     if not lexical:
         return False
     last = lexical[-1]
@@ -1090,8 +1151,8 @@ def add_triple_if_clean(triples, seen, subject_text, predicate, object_text, sen
         return False
     subject_quality = node_quality_score(subject_text)
     object_quality = node_quality_score(object_text)
-    subject_doc = nlp(subject_text)
-    object_doc = nlp(object_text)
+    subject_doc = cached_nlp(subject_text)
+    object_doc = cached_nlp(object_text)
     subject_has_nominal = any(t.pos_ in {"NOUN", "PROPN", "NUM"} for t in content_tokens(subject_doc))
     object_has_nominal = any(t.pos_ in {"NOUN", "PROPN", "NUM", "ADJ"} for t in content_tokens(object_doc))
     if subject_quality < 0.25 or object_quality < 0.25:
@@ -1134,7 +1195,7 @@ def object_tokens_for_verb(verb):
 
 def add_rule_based_triples_for_sentence(sentence, triples, seen):
     accepted = 0
-    for sent in nlp(sentence).sents:
+    for sent in cached_nlp(sentence).sents:
         verbs = [t for t in sent if t.pos_ in {"VERB", "AUX"} and t.dep_ in {"ROOT", "conj", "ccomp", "xcomp", "relcl"}]
         for verb in verbs:
             subjects = subject_tokens_for_verb(verb)
@@ -1196,7 +1257,7 @@ def predicate_key(predicate):
     predicate = normalize_predicate(predicate)
     if predicate in {"inception", "published_in", "started_production"}:
         return "inception"
-    doc = nlp(predicate)
+    doc = cached_nlp(predicate)
     lemmas = [
         token.lemma_.casefold()
         for token in doc
@@ -1282,11 +1343,19 @@ def deduplicate_triples(triples):
         if not key[0] or not key[1] or not key[2]:
             continue
         normalized = dict(triple)
-        normalized["predicate"] = normalize_predicate(
-            normalized.get("predicate", ""),
-            normalized.get("object", ""),
-            normalized.get("evidence", ""),
-        )
+        canonical_relation = normalize_space(normalized.get("canonical_relation", ""))
+        if canonical_relation and normalized.get("open_relation") is False:
+            # ``normalize_predicate`` lemmatizes canonical IDs such as
+            # ``has_capital`` to ``have_capital``.  Once assembly has resolved
+            # a registered relation, preserve that closed-schema ID through
+            # deduplication; the observed surface remains available separately.
+            normalized["predicate"] = canonical_relation
+        else:
+            normalized["predicate"] = normalize_predicate(
+                normalized.get("predicate", ""),
+                normalized.get("object", ""),
+                normalized.get("evidence", ""),
+            )
         normalized["evidence_list"] = list(normalized.get("evidence_list", [normalized.get("evidence", "")]))
         normalized["duplicate_count"] = int(normalized.get("duplicate_count", 1))
         if key not in merged:
@@ -1666,7 +1735,7 @@ def match_node(phrase, nodes):
 def make_fallback_node(phrase, evidence, score=None, supporting_triple=None):
     """Tạo nút dự phòng khi phrase chưa khớp được với nút nào sẵn có."""
     phrase = normalize_entity_boundary_text(phrase, evidence)
-    doc = nlp(phrase)
+    doc = cached_nlp(phrase)
     canonical = canonical_phrase(phrase)
     label = doc.ents[0].label_ if doc.ents else "CONCEPT"
     label = normalize_spacy_entity_label(phrase, label, evidence)
@@ -1826,17 +1895,18 @@ FOCUS_STOPWORDS = {
 }
 
 
+@lru_cache(maxsize=8192)
 def focus_tokens(text):
     """Lấy các token trọng tâm dùng để so khớp với keyphrase."""
-    doc = nlp(normalize_space(text))
-    return {
+    doc = cached_nlp(text)
+    return frozenset({
         token.lemma_.casefold()
         for token in doc
         if not token.is_stop
         and not token.is_punct
         and token.lemma_.casefold() not in FOCUS_STOPWORDS
         and len(token.lemma_) > 2
-    }
+    })
 
 
 def extract_focus_keyphrases(context_text, top_n=12):
@@ -1855,7 +1925,7 @@ def extract_focus_keyphrases(context_text, top_n=12):
         )
         return [normalize_space(phrase) for phrase, score in pairs if normalize_space(phrase)]
     except Exception:
-        doc = nlp(context_text[:5000])
+        doc = cached_nlp(context_text[:5000])
         candidates = []
         for chunk in doc.noun_chunks:
             phrase = normalize_space(chunk.text)
@@ -1927,6 +1997,8 @@ def edge_focus_penalty(subject, object_data):
 
 def rank_edges(graph, context_text=None, focus_keyphrases=None):
     """Xếp hạng các cạnh theo độ mạnh, độ trung tâm và độ phù hợp ngữ cảnh."""
+    from .provenance import provenance_fields
+
     focus_keyphrases = focus_keyphrases if focus_keyphrases is not None else extract_focus_keyphrases(context_text or "")
     centrality = graph_centrality_scores(graph)
     output = []
@@ -1934,6 +2006,8 @@ def rank_edges(graph, context_text=None, focus_keyphrases=None):
         if edge.get("edge_role") and edge.get("edge_role") != "fact_relation":
             continue
         if graph.nodes[source].get("graph_level") != "entity" or graph.nodes[target].get("graph_level") not in {None, "entity"}:
+            continue
+        if edge.get("mcq_target_eligible") is False:
             continue
         subject = graph.nodes[source]
         object_data = graph.nodes[target]
@@ -1959,6 +2033,10 @@ def rank_edges(graph, context_text=None, focus_keyphrases=None):
         )
         focus_score = max(0.0, min(1.0, focus_score))
         output.append({
+            "id": edge.get("id", edge.get("claim_id", "")) or f"{source}__{key}__{target}",
+            "source": source,
+            "target": target,
+            "key": key,
             "subject": subject["name"],
             "subject_type": subject["type"],
             "subject_aliases": subject["aliases"],
@@ -1990,8 +2068,12 @@ def rank_edges(graph, context_text=None, focus_keyphrases=None):
             "keyword_overlap": round(float(keyword_score), 4),
             "focus_penalty": round(float(penalty), 4),
             "focus_keyphrases": focus_keyphrases,
+            "evidence_list": list(edge.get("evidence", []) or []),
+            **provenance_fields(edge),
         })
     for edge in graph.graph.get("literal_edges", []):
+        if edge.get("mcq_target_eligible") is False:
+            continue
         source = edge.get("source")
         if source not in graph.nodes:
             continue
@@ -2024,6 +2106,10 @@ def rank_edges(graph, context_text=None, focus_keyphrases=None):
         )
         focus_score = max(0.0, min(1.0, focus_score))
         output.append({
+            "id": edge.get("id", edge.get("claim_id", "")) or f"{source}__{edge.get('key', edge.get('predicate', 'literal'))}",
+            "source": source,
+            "target": edge.get("target", ""),
+            "key": edge.get("key", edge.get("predicate", "")),
             "subject": subject["name"],
             "subject_type": subject["type"],
             "subject_aliases": subject["aliases"],
@@ -2057,6 +2143,8 @@ def rank_edges(graph, context_text=None, focus_keyphrases=None):
             "keyword_overlap": round(float(keyword_score), 4),
             "focus_penalty": round(float(penalty), 4),
             "focus_keyphrases": focus_keyphrases,
+            "evidence_list": list(edge.get("evidence", []) or []),
+            **provenance_fields(edge),
         })
     return sorted(output, key=lambda item: item.get("focus_score", item["score"]), reverse=True)
 

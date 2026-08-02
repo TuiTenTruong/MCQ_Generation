@@ -6,8 +6,14 @@ import json
 from pathlib import Path
 import random
 import re
+from collections import Counter
 
-from .qa_graph_alignment import group_squad_rows, normalize_space, stable_id
+from .qa_graph_alignment import (
+    answer_grounded_input_quality,
+    group_squad_rows,
+    normalize_space,
+    stable_id,
+)
 
 
 DIFFICULTY_LABELS = ("EASY", "MEDIUM", "HARD")
@@ -17,6 +23,18 @@ STRICT_INPUT_STOPWORDS = {
     "it", "its", "of", "on", "or", "the", "their", "this", "these", "to",
     "was", "were", "what", "when", "where", "which", "who", "why", "with",
 }
+MAX_STRICT_ANSWER_TOKENS = 12
+MIN_STRICT_QUESTION_CHARS = 12
+MAX_STRICT_QUESTION_CHARS = 180
+STRICT_INTERROGATIVE_RE = re.compile(
+    r"\b(?:what|which|who|whom|whose|when|where|why|how)\b",
+    re.IGNORECASE,
+)
+CLAUSE_LIKE_ANSWER_START_RE = re.compile(
+    r"^(?:adding|because|by\s+\w+ing|received|set\s+in|the\s+reason\s+is|"
+    r"this\s+(?:is|was)|when\s+|while\s+)",
+    re.IGNORECASE,
+)
 
 
 def _item_get(item, key, default=None):
@@ -30,7 +48,7 @@ def _item_get(item, key, default=None):
 
 def _load_split(dataset_name, split, *, dataset_path=None, config_name=None):
     try:
-        from datasets import load_dataset, load_from_disk
+        from datasets import Dataset, load_dataset, load_from_disk
     except ModuleNotFoundError as exc:
         raise ModuleNotFoundError(
             "The 'datasets' package is required to load SQuAD/HotpotQA. "
@@ -39,6 +57,8 @@ def _load_split(dataset_name, split, *, dataset_path=None, config_name=None):
 
     path = Path(dataset_path) if dataset_path else None
     if path and path.exists():
+        if path.is_file() and path.suffix.casefold() == ".arrow":
+            return Dataset.from_file(str(path))
         dataset = load_from_disk(str(path))
         try:
             return dataset[split]
@@ -49,6 +69,20 @@ def _load_split(dataset_name, split, *, dataset_path=None, config_name=None):
     if config_name:
         return load_dataset(dataset_name, config_name, split=split)
     return load_dataset(dataset_name, split=split)
+
+
+def _iter_rows_by_indices(dataset, indices, batch_size=512):
+    """Yield shuffled rows with vectorized Arrow gathers when available."""
+    if not hasattr(dataset, "select"):
+        for index in indices:
+            yield index, dataset[index]
+        return
+    batch_size = max(1, int(batch_size))
+    for start in range(0, len(indices), batch_size):
+        batch_indices = indices[start:start + batch_size]
+        selected = dataset.select(batch_indices)
+        for index, row in zip(batch_indices, selected):
+            yield index, row
 
 
 def _find_answer_start(context, answer):
@@ -88,6 +122,14 @@ def _answer_leaks_in_question(question, answer):
         choices = {_normalize.casefold() for _normalize in match.groups()}
         if choices & answer_tokens:
             return True
+    question_tokens = set(_content_tokens(question))
+    overlap = answer_tokens & question_tokens
+    if (
+        len(answer_tokens) >= 3
+        and len(overlap) >= 3
+        and len(overlap) / max(1, len(answer_tokens)) >= 0.8
+    ):
+        return True
     return False
 
 
@@ -147,6 +189,14 @@ def strict_sft_input_quality(row, *, min_question_overlap=0.20):
     answer = normalize_space(row.get("answer", ""))
     context = normalize_space(row.get("context", ""))
     reasons = []
+    if len(question) < MIN_STRICT_QUESTION_CHARS:
+        reasons.append("question_too_short")
+    if len(question) > MAX_STRICT_QUESTION_CHARS:
+        reasons.append("question_too_long")
+    if not question.endswith("?"):
+        reasons.append("question_not_interrogative_punctuation")
+    if not STRICT_INTERROGATIVE_RE.search(question):
+        reasons.append("question_not_wh_form")
     if _answer_leaks_in_question(question, answer):
         reasons.append("answer_leak_in_question")
 
@@ -163,6 +213,13 @@ def strict_sft_input_quality(row, *, min_question_overlap=0.20):
         reasons.append("binary_or_yes_no_question")
     if not _content_tokens(answer):
         reasons.append("weak_answer_surface")
+    answer_words = re.findall(r"[^\W_]+", answer, flags=re.UNICODE)
+    if len(answer_words) > MAX_STRICT_ANSWER_TOKENS:
+        reasons.append("answer_surface_too_long")
+    if CLAUSE_LIKE_ANSWER_START_RE.search(answer):
+        reasons.append("clause_like_answer_surface")
+    if answer.endswith((".", "?", "!")) and len(answer_words) >= 6:
+        reasons.append("sentence_like_answer_surface")
     return {
         "valid": not reasons,
         "reasons": list(dict.fromkeys(reasons)),
@@ -173,7 +230,7 @@ def strict_sft_input_quality(row, *, min_question_overlap=0.20):
 def prepare_strict_sft_input_row(
     row,
     *,
-    window_sentences=0,
+    window_sentences=1,
     min_question_overlap=0.20,
 ):
     """Crop a QA row to its answer evidence and reject noisy SFT inputs."""
@@ -181,22 +238,60 @@ def prepare_strict_sft_input_row(
     answer = normalize_space(item.get("answer", ""))
     context = normalize_space(item.get("context", ""))
     answer_start = item.get("answer_start")
-    window = answer_sentence_window(
-        context,
-        answer,
-        answer_start,
-        window_sentences=window_sentences,
-    )
-    if not window:
-        return None
-    item["source_context"] = context
-    item["source_answer_start"] = window["source_answer_start"]
-    item["source_context_length"] = window["source_context_length"]
-    item["context"] = window["context"]
-    item["answer_start"] = window["answer_start"]
-    item["answers"] = {"text": [answer], "answer_start": [window["answer_start"]]}
-    item["strict_context_window_mode"] = "answer_sentence_window"
-    item["strict_context_window_sentence_count"] = window["window_sentence_count"]
+    source = normalize_space(
+        item.get("dataset_source", "") or item.get("source", "")
+    ).casefold()
+    if source == "hotpotqa":
+        # HotpotQA bridge/comparison labels depend on multiple supporting
+        # documents. Cropping to the answer sentence destroys the second side
+        # of the reasoning chain and can merge unrelated QA rows that happen
+        # to share that sentence.
+        resolved_start = _find_answer_start(context, answer)
+        if resolved_start is None:
+            return None
+        try:
+            declared_start = int(answer_start)
+        except (TypeError, ValueError):
+            declared_start = None
+        if (
+            declared_start is not None
+            and context[declared_start:declared_start + len(answer)].casefold()
+            == answer.casefold()
+        ):
+            resolved_start = declared_start
+        supporting_titles = [
+            normalize_space(title)
+            for title in _as_list(item.get("supporting_titles", []))
+            if normalize_space(title)
+        ]
+        context_key = context.casefold()
+        if supporting_titles and any(title.casefold() not in context_key for title in supporting_titles):
+            return None
+        item["source_context"] = context
+        item["source_answer_start"] = resolved_start
+        item["source_context_length"] = len(context)
+        item["context"] = context
+        item["answer_start"] = resolved_start
+        item["answers"] = {"text": [answer], "answer_start": [resolved_start]}
+        item["strict_context_window_mode"] = "hotpot_supporting_context"
+        item["strict_context_window_sentence_count"] = len(_sentence_spans(context))
+    else:
+        window = answer_sentence_window(
+            context,
+            answer,
+            answer_start,
+            window_sentences=window_sentences,
+        )
+        if not window:
+            return None
+        item["source_context"] = context
+        item["source_answer_start"] = window["source_answer_start"]
+        item["source_context_length"] = window["source_context_length"]
+        item["context"] = window["context"]
+        item["answer_start"] = window["answer_start"]
+        item["answers"] = {"text": [answer], "answer_start": [window["answer_start"]]}
+        item["strict_context_window_mode"] = "answer_sentence_window"
+        item["strict_context_window_sentence_count"] = window["window_sentence_count"]
     quality = strict_sft_input_quality(item, min_question_overlap=min_question_overlap)
     item["strict_sft_input"] = True
     item["strict_input_quality_score"] = quality["question_context_overlap"]
@@ -342,12 +437,27 @@ def sample_squad_rows(
     difficulty_targets=None,
     allow_difficulty_backfill=False,
     strict_sft_inputs=False,
-    strict_window_sentences=0,
+    require_answer_groundable=False,
+    max_preflight_relation_share=0.0,
+    strict_window_sentences=1,
     strict_min_question_overlap=0.20,
+    excluded_question_ids=None,
 ):
     dataset = _load_split("rajpurkar/squad", split, dataset_path=dataset_path)
+    excluded_question_ids = {
+        str(value).strip() for value in (excluded_question_ids or ()) if str(value).strip()
+    }
     eligible = []
-    for index, row in enumerate(dataset):
+    seen_content = set()
+    preflight_relation_counts = {}
+    max_per_preflight_relation = (
+        max(1, int(n_questions * float(max_preflight_relation_share) + 0.999))
+        if require_answer_groundable and float(max_preflight_relation_share) > 0.0
+        else 0
+    )
+    indices = list(range(len(dataset)))
+    random.Random(seed).shuffle(indices)
+    for index, row in _iter_rows_by_indices(dataset, indices):
         context = normalize_space(_item_get(row, "context", ""))
         question = normalize_space(_item_get(row, "question", ""))
         answers = _item_get(row, "answers", {}) or {}
@@ -371,6 +481,8 @@ def sample_squad_rows(
         item["squad_index"] = index
         item["sampling_difficulty"] = infer_squad_sampling_difficulty(item)
         item["sampling_difficulty_source"] = "squad_pre_alignment_heuristic"
+        if str(item.get("id") or "").strip() in excluded_question_ids:
+            continue
         if strict_sft_inputs:
             item = prepare_strict_sft_input_row(
                 item,
@@ -379,7 +491,34 @@ def sample_squad_rows(
             )
             if item is None:
                 continue
+        content_key = (
+            normalize_space(item.get("context", "")).casefold(),
+            normalize_space(item.get("question", "")).casefold(),
+            normalize_space(item.get("answer", "")).casefold(),
+        )
+        if content_key in seen_content:
+            continue
+        if require_answer_groundable:
+            grounding = answer_grounded_input_quality(item)
+            if not grounding["valid"]:
+                continue
+            relation = grounding["relation"]
+            if (
+                max_per_preflight_relation
+                and preflight_relation_counts.get(relation, 0) >= max_per_preflight_relation
+            ):
+                continue
+            item["preflight_grounded_relation"] = grounding["relation"]
+            item["preflight_relation_direction"] = grounding["relation_direction"]
+            item["preflight_grounding_method"] = grounding["method"]
+            item["preflight_grounding_valid"] = True
+            preflight_relation_counts[relation] = (
+                preflight_relation_counts.get(relation, 0) + 1
+            )
         eligible.append(item)
+        seen_content.add(content_key)
+        if not balance_by_difficulty and len(eligible) >= n_questions:
+            break
 
     if len(eligible) < n_questions:
         raise ValueError(f"Only {len(eligible)} eligible SQuAD questions; requested {n_questions}.")
@@ -392,7 +531,7 @@ def sample_squad_rows(
             allow_backfill=allow_difficulty_backfill,
             source_name="SQuAD",
         )
-    return random.Random(seed).sample(eligible, n_questions)
+    return eligible[:n_questions]
 
 
 def _as_list(value):
@@ -440,6 +579,81 @@ def _hotpot_supporting_titles(supporting_facts):
     return titles
 
 
+def _hotpot_supporting_references(row):
+    """Return normalized ``(title, sentence_index)`` support annotations."""
+
+    supporting_facts = _item_get(row, "supporting_facts", {}) or {}
+    references = []
+    if isinstance(supporting_facts, dict):
+        references = list(zip(
+            _as_list(supporting_facts.get("title")),
+            _as_list(supporting_facts.get("sent_id")),
+        ))
+    else:
+        for fact in _as_list(supporting_facts):
+            if isinstance(fact, dict):
+                references.append((fact.get("title", ""), fact.get("sent_id")))
+            elif isinstance(fact, (list, tuple)) and len(fact) >= 2:
+                references.append((fact[0], fact[1]))
+
+    output = []
+    for title, sentence_id in references:
+        title = normalize_space(title)
+        try:
+            sentence_id = int(sentence_id)
+        except (TypeError, ValueError):
+            continue
+        if title and sentence_id >= 0:
+            output.append((title, sentence_id))
+    return output
+
+
+def _hotpot_supporting_fact_records(row, documents=None):
+    """Retain HotpotQA's annotated evidence sentences with their provenance."""
+    references = _hotpot_supporting_references(row)
+
+    sentence_groups = {
+        normalize_space(title): _as_list(sentences)
+        for title, sentences in _hotpot_context_pairs(
+            _item_get(row, "context", {})
+        )
+        if normalize_space(title)
+    }
+    records = []
+    provenance_lookup = {}
+    for document in documents or []:
+        document_title = normalize_space(document.get("title", ""))
+        for sentence in document.get("sentences", []) or []:
+            try:
+                sentence_index = int(sentence.get("sentence_id", sentence.get("sentence_index", -1)))
+            except (TypeError, ValueError):
+                continue
+            provenance_lookup[(document_title.casefold(), sentence_index)] = sentence
+
+    for title, sentence_id in references:
+        sentences = sentence_groups.get(title, [])
+        if sentence_id < 0 or sentence_id >= len(sentences):
+            continue
+        sentence = normalize_space(sentences[sentence_id])
+        if not sentence:
+            continue
+        record = {
+            "title": title,
+            "sentence_index": sentence_id,
+            "sentence": sentence,
+        }
+        provenance = provenance_lookup.get((title.casefold(), sentence_id), {})
+        if provenance:
+            record.update({
+                "evidence_id": provenance.get("evidence_id", ""),
+                "document_id": provenance.get("document_id", ""),
+                "sentence_id": provenance.get("sentence_id", str(sentence_id)),
+                "is_supporting": True,
+            })
+        records.append(record)
+    return records
+
+
 def _join_hotpot_sentences(sentences):
     flat = []
     for sentence in _as_list(sentences):
@@ -475,6 +689,43 @@ def _build_hotpot_context(row, context_mode="supporting"):
     return normalize_space(" ".join(paragraphs)), supporting_titles
 
 
+def _build_hotpot_documents(row, *, context_mode="supporting", sample_id=""):
+    """Build structured documents without flattening sentence provenance."""
+
+    from .provenance import normalize_documents
+
+    pairs = _hotpot_context_pairs(_item_get(row, "context", {}))
+    supporting_titles = _hotpot_supporting_titles(_item_get(row, "supporting_facts", {}))
+    supporting_references = {
+        (title.casefold(), sentence_id)
+        for title, sentence_id in _hotpot_supporting_references(row)
+    }
+    selected = []
+    for document_index, (title, sentences) in enumerate(pairs):
+        title = normalize_space(title)
+        if context_mode == "supporting" and supporting_titles and title not in supporting_titles:
+            continue
+        sentence_rows = []
+        for sentence_index, sentence in enumerate(_as_list(sentences)):
+            text = normalize_space(sentence)
+            if not text:
+                continue
+            sentence_rows.append({
+                "sentence_id": str(sentence_index),
+                "text": text,
+                "is_supporting": (title.casefold(), sentence_index) in supporting_references,
+            })
+        if sentence_rows:
+            selected.append({
+                "document_id": f"{sample_id}:doc_{document_index}",
+                "title": title,
+                "sentences": sentence_rows,
+            })
+    if not selected and context_mode == "supporting":
+        return _build_hotpot_documents(row, context_mode="full", sample_id=sample_id)
+    return normalize_documents(selected, context_id=sample_id)
+
+
 def hotpot_row_to_squad_row(
     row,
     index,
@@ -492,7 +743,8 @@ def hotpot_row_to_squad_row(
     if answer.casefold() in {"yes", "no"} and not include_yes_no:
         return None
 
-    context, supporting_titles = _build_hotpot_context(row, context_mode=context_mode)
+    effective_context_mode = context_mode
+    context, supporting_titles = _build_hotpot_context(row, context_mode=effective_context_mode)
     answer_start = _find_answer_start(context, answer)
     if answer_start is None and context_mode == "supporting":
         full_context, full_supporting_titles = _build_hotpot_context(row, context_mode="full")
@@ -501,8 +753,15 @@ def hotpot_row_to_squad_row(
             context = full_context
             supporting_titles = full_supporting_titles
             answer_start = full_start
+            effective_context_mode = "full"
 
     if require_answer_in_context and answer_start is None:
+        return None
+    context_key = context.casefold()
+    if supporting_titles and any(
+        normalize_space(title).casefold() not in context_key
+        for title in supporting_titles
+    ):
         return None
     if not (min_chars <= len(context) <= max_chars):
         return None
@@ -510,10 +769,21 @@ def hotpot_row_to_squad_row(
     row_id = normalize_space(_item_get(row, "id", "") or _item_get(row, "_id", ""))
     if not row_id:
         row_id = stable_id(f"hotpotqa\n{question}\n{answer}", prefix="qa")
+    sample_id = f"hotpotqa_{row_id}"
+    documents = _build_hotpot_documents(
+        row,
+        context_mode=effective_context_mode,
+        sample_id=sample_id,
+    )
+    evidence_records = [
+        dict(sentence)
+        for document in documents
+        for sentence in document.get("sentences", []) or []
+    ]
     title = ", ".join(sorted(supporting_titles)) or f"HotpotQA {index}"
     level = normalize_space(_item_get(row, "level", ""))
     return {
-        "id": f"hotpotqa_{row_id}",
+        "id": sample_id,
         "title": title,
         "context": context,
         "question": question,
@@ -530,8 +800,63 @@ def hotpot_row_to_squad_row(
         "hotpotqa_level": level,
         "hotpotqa_type": normalize_space(_item_get(row, "type", "")),
         "supporting_titles": sorted(supporting_titles),
+        "supporting_facts": _hotpot_supporting_fact_records(row, documents=documents),
+        "documents": documents,
+        "evidence_records": evidence_records,
+        "hotpotqa_context_mode": effective_context_mode,
         "sampling_difficulty": normalize_sampling_difficulty(level),
         "sampling_difficulty_source": "hotpotqa_level",
+    }
+
+
+def hotpot_multihop_input_quality(item):
+    """Preflight Hotpot structure without forcing a direct answer relation."""
+
+    supporting_facts = [
+        fact for fact in item.get("supporting_facts", []) or []
+        if isinstance(fact, dict) and normalize_space(fact.get("sentence", ""))
+    ]
+    evidence_ids = list(dict.fromkeys(
+        normalize_space(fact.get("evidence_id", ""))
+        for fact in supporting_facts
+        if normalize_space(fact.get("evidence_id", ""))
+    ))
+    document_ids = list(dict.fromkeys(
+        normalize_space(fact.get("document_id", ""))
+        for fact in supporting_facts
+        if normalize_space(fact.get("document_id", ""))
+    ))
+    titles = list(dict.fromkeys(
+        normalize_space(fact.get("title", ""))
+        for fact in supporting_facts
+        if normalize_space(fact.get("title", ""))
+    ))
+    answer = normalize_space(item.get("answer", ""))
+    question = normalize_space(item.get("question", ""))
+    support_text = normalize_space(" ".join(fact.get("sentence", "") for fact in supporting_facts))
+    reasons = []
+    if len(supporting_facts) < 2 or len(evidence_ids) < 2:
+        reasons.append("hotpot_preflight_requires_two_supporting_facts")
+    if max(len(document_ids), len(titles)) < 2:
+        reasons.append("hotpot_preflight_requires_two_documents")
+    if not answer or answer.casefold() not in support_text.casefold():
+        reasons.append("hotpot_preflight_answer_not_in_support")
+    question_tokens = set(_content_tokens(question)) - set(_content_tokens(answer))
+    support_tokens = set(_content_tokens(support_text))
+    overlap = len(question_tokens & support_tokens) / len(question_tokens) if question_tokens else 0.0
+    if overlap < 0.15:
+        reasons.append("hotpot_preflight_low_question_support_overlap")
+    hotpot_type = normalize_space(item.get("hotpotqa_type", "bridge")).casefold() or "bridge"
+    return {
+        "valid": not reasons,
+        "reasons": list(dict.fromkeys(reasons)),
+        "relation": f"hotpot_{hotpot_type}_path",
+        "relation_direction": "answer_is_object",
+        "method": "hotpot_supporting_provenance",
+        "supporting_fact_count": len(supporting_facts),
+        "evidence_count": len(evidence_ids),
+        "document_count": max(len(document_ids), len(titles)),
+        "question_support_overlap": round(overlap, 4),
     }
 
 
@@ -552,8 +877,11 @@ def sample_hotpotqa_rows(
     difficulty_targets=None,
     allow_difficulty_backfill=False,
     strict_sft_inputs=False,
+    require_answer_groundable=False,
+    max_preflight_relation_share=0.0,
     strict_window_sentences=0,
     strict_min_question_overlap=0.20,
+    excluded_question_ids=None,
 ):
     dataset = _load_split(
         dataset_name,
@@ -562,7 +890,19 @@ def sample_hotpotqa_rows(
         config_name=config_name,
     )
     eligible = []
-    for index, row in enumerate(dataset):
+    excluded_question_ids = {
+        str(value).strip() for value in (excluded_question_ids or ()) if str(value).strip()
+    }
+    seen_content = set()
+    preflight_relation_counts = {}
+    max_per_preflight_relation = (
+        max(1, int(n_questions * float(max_preflight_relation_share) + 0.999))
+        if require_answer_groundable and float(max_preflight_relation_share) > 0.0
+        else 0
+    )
+    indices = list(range(len(dataset)))
+    random.Random(seed).shuffle(indices)
+    for index, row in _iter_rows_by_indices(dataset, indices):
         item = hotpot_row_to_squad_row(
             row,
             index,
@@ -573,6 +913,8 @@ def sample_hotpotqa_rows(
             max_chars=max_chars,
         )
         if item is not None:
+            if str(item.get("id") or "").strip() in excluded_question_ids:
+                continue
             if strict_sft_inputs:
                 item = prepare_strict_sft_input_row(
                     item,
@@ -581,7 +923,40 @@ def sample_hotpotqa_rows(
                 )
                 if item is None:
                     continue
+            content_key = (
+                normalize_space(item.get("context", "")).casefold(),
+                normalize_space(item.get("question", "")).casefold(),
+                normalize_space(item.get("answer", "")).casefold(),
+            )
+            if content_key in seen_content:
+                continue
+            if require_answer_groundable:
+                grounding = hotpot_multihop_input_quality(item)
+                if not grounding["valid"]:
+                    grounding = answer_grounded_input_quality(item)
+                if not grounding["valid"]:
+                    continue
+                relation = grounding["relation"]
+                if (
+                    max_per_preflight_relation
+                    and preflight_relation_counts.get(relation, 0)
+                    >= max_per_preflight_relation
+                ):
+                    continue
+                item["preflight_grounded_relation"] = grounding["relation"]
+                item["preflight_relation_direction"] = grounding["relation_direction"]
+                item["preflight_grounding_method"] = grounding["method"]
+                item["preflight_grounding_valid"] = True
+                item["preflight_supporting_fact_count"] = grounding.get("supporting_fact_count", 1)
+                item["preflight_evidence_count"] = grounding.get("evidence_count", 1)
+                item["preflight_document_count"] = grounding.get("document_count", 1)
+                preflight_relation_counts[relation] = (
+                    preflight_relation_counts.get(relation, 0) + 1
+                )
             eligible.append(item)
+            seen_content.add(content_key)
+            if not balance_by_difficulty and len(eligible) >= n_questions:
+                break
 
     if len(eligible) < n_questions:
         raise ValueError(f"Only {len(eligible)} eligible HotpotQA questions; requested {n_questions}.")
@@ -594,7 +969,7 @@ def sample_hotpotqa_rows(
             allow_backfill=allow_difficulty_backfill,
             source_name="HotpotQA",
         )
-    return random.Random(seed).sample(eligible, n_questions)
+    return eligible[:n_questions]
 
 
 def contexts_from_question_rows(rows):
@@ -631,11 +1006,23 @@ def build_trial_question_set(
     squad_difficulty_targets=None,
     hotpotqa_difficulty_targets=None,
     strict_sft_inputs=False,
-    strict_window_sentences=0,
+    require_answer_groundable=False,
+    max_preflight_relation_share=0.0,
+    hotpotqa_max_preflight_relation_share=None,
+    strict_window_sentences=1,
     strict_min_question_overlap=0.20,
+    excluded_question_ids=None,
 ):
+    excluded_question_ids = {
+        str(value).strip() for value in (excluded_question_ids or ()) if str(value).strip()
+    }
     squad_difficulty_targets = dict(squad_difficulty_targets or _difficulty_targets(squad_questions))
     hotpotqa_difficulty_targets = dict(hotpotqa_difficulty_targets or _difficulty_targets(hotpotqa_questions))
+    hotpotqa_relation_share = (
+        max_preflight_relation_share
+        if hotpotqa_max_preflight_relation_share is None
+        else float(hotpotqa_max_preflight_relation_share)
+    )
     squad_rows = sample_squad_rows(
         squad_questions,
         split=squad_split,
@@ -647,8 +1034,11 @@ def build_trial_question_set(
         difficulty_targets=squad_difficulty_targets,
         allow_difficulty_backfill=allow_difficulty_backfill,
         strict_sft_inputs=strict_sft_inputs,
+        require_answer_groundable=require_answer_groundable,
+        max_preflight_relation_share=max_preflight_relation_share,
         strict_window_sentences=strict_window_sentences,
         strict_min_question_overlap=strict_min_question_overlap,
+        excluded_question_ids=excluded_question_ids,
     ) if squad_questions else []
     hotpotqa_rows = sample_hotpotqa_rows(
         hotpotqa_questions,
@@ -666,8 +1056,11 @@ def build_trial_question_set(
         difficulty_targets=hotpotqa_difficulty_targets,
         allow_difficulty_backfill=allow_difficulty_backfill,
         strict_sft_inputs=strict_sft_inputs,
+        require_answer_groundable=require_answer_groundable,
+        max_preflight_relation_share=hotpotqa_relation_share,
         strict_window_sentences=strict_window_sentences,
         strict_min_question_overlap=strict_min_question_overlap,
+        excluded_question_ids=excluded_question_ids,
     ) if hotpotqa_questions else []
     rows = squad_rows + hotpotqa_rows
     contexts = contexts_from_question_rows(rows)
@@ -686,6 +1079,15 @@ def build_trial_question_set(
         "balance_by_difficulty": balance_by_difficulty,
         "allow_difficulty_backfill": allow_difficulty_backfill,
         "strict_sft_inputs": strict_sft_inputs,
+        "require_answer_groundable": require_answer_groundable,
+        "max_preflight_relation_share": max_preflight_relation_share,
+        "hotpotqa_max_preflight_relation_share": hotpotqa_relation_share,
+        "preflight_relation_counts": dict(sorted(
+            Counter(
+                row.get("preflight_grounded_relation", "unknown")
+                for row in rows
+            ).items()
+        )),
         "strict_window_sentences": strict_window_sentences,
         "strict_min_question_overlap": strict_min_question_overlap,
         "difficulty_targets": {
@@ -702,6 +1104,7 @@ def build_trial_question_set(
         "hotpotqa_context_mode": hotpotqa_context_mode,
         "include_hotpotqa_yes_no": include_hotpotqa_yes_no,
         "require_hotpotqa_answer_in_context": require_hotpotqa_answer_in_context,
+        "excluded_question_id_count": len(excluded_question_ids),
     }
     return {"questions": rows, "contexts": contexts, "summary": summary}
 

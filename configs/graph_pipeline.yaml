@@ -8,9 +8,17 @@
 # Package this directory alongside the code when running on Kaggle/Modal, and
 # assert `config_version != "inline_fallback"` at startup.
 
-version: trainmcq_graph_v1
-dataset_version: trainmcq_qa_graph_2026_07
+version: trainmcq_graph_v6
+dataset_version: trainmcq_graph_first_mcq_2026_08_v6
 seed: 42
+
+contracts:
+  evidence_provenance: document_sentence_v1
+  question_plan: graph_first_question_plan_v2
+  question_generator: masked_question_plan_v3
+  question_output: question_json_v2
+  mcq_validator: graph_mcq_validator_v1
+  difficulty: complete_item_difficulty_v1
 
 graph:
   node_min_score: 0.35
@@ -33,6 +41,12 @@ sft:
   min_relation_specificity: 0.50
   strict_graph_origins:
     - raw_extractor_graph
+  # Kept opt-in for diagnostic comparisons.  The production strict path stays
+  # raw-graph-only; safe dependency frames are promoted during extraction instead.
+  evidence_grounded_projection: false
+  # Unregistered predicates are allowed only on the provenance path above and
+  # only when their observed relation surface agrees with the gold question.
+  allow_dynamic_evidence_relations: true
   # "graph" conditions the generator on structural difficulty computed from the
   # supporting subgraph; "sampling" restores the dataset-heuristic label.
   difficulty_label_source: graph

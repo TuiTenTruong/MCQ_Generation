@@ -685,6 +685,32 @@ Return JSON only: {"distractors": ["...", "...", "..."]}.
 """
 
 
+QWEN_DISTRACTOR_MAX_ATTEMPTS = 3
+
+
+def _validated_qwen_distractor_values(result):
+    values = result.get("distractors") if isinstance(result, dict) else None
+    if not isinstance(values, list):
+        raise ValueError("Qwen distractor output must contain a distractors list.")
+    return [normalize_space(value) for value in values if normalize_space(value)]
+
+
+def _call_qwen_for_distractors(system_prompt, payload):
+    last_error = None
+    for _ in range(max(1, int(QWEN_DISTRACTOR_MAX_ATTEMPTS))):
+        try:
+            result = call_qwen(
+                system_prompt,
+                payload,
+                required_keys=["distractors"],
+                generation_profile="distractor_generation",
+            )
+            return _validated_qwen_distractor_values(result)
+        except (TypeError, ValueError) as error:
+            last_error = error
+    raise last_error or ValueError("Qwen distractor generation failed.")
+
+
 def qwen_distractor_candidates(question_data, count=8):
     """Nhờ Qwen tạo thêm distractor khi nguồn cấu trúc không đủ."""
     payload = {
@@ -697,8 +723,8 @@ def qwen_distractor_candidates(question_data, count=8):
         "requested_difficulty": requested_difficulty(question_data) or "EASY",
         "number_of_candidates": count,
     }
-    result = call_qwen(DISTRACTOR_SYSTEM_PROMPT, payload, generation_profile="distractor_generation")
-    return [{"text": value, "source": "qwen"} for value in result.get("distractors", [])]
+    values = _call_qwen_for_distractors(DISTRACTOR_SYSTEM_PROMPT, payload)
+    return [{"text": value, "source": "qwen"} for value in values]
 
 
 def candidates_with_source(records, source):
@@ -747,9 +773,9 @@ def emergency_qwen_distractor_candidates(question_data, previous_candidates=None
             "same granularity, and no overlap with the failed candidates."
         ),
     }
-    result = call_qwen(EMERGENCY_DISTRACTOR_SYSTEM_PROMPT, payload, generation_profile="distractor_generation")
+    values = _call_qwen_for_distractors(EMERGENCY_DISTRACTOR_SYSTEM_PROMPT, payload)
     source = "qwen_emergency_person" if effective_answer_type(question_data) == "PERSON" else "qwen_emergency"
-    return [{"text": value, "source": source} for value in result.get("distractors", [])]
+    return [{"text": value, "source": source} for value in values]
 
 
 NUMBER_WORDS = {
@@ -931,6 +957,10 @@ def context_graph_candidates(question_data, graph, limit=40):
     for _, data in graph.nodes(data=True):
         if str(data.get("node_kind", "")).casefold() == "relation":
             continue
+        if str(data.get("graph_level", "")).casefold() in {"topic", "relation"}:
+            continue
+        if str(data.get("node_kind", "")).casefold() == "topic":
+            continue
         if str(data.get("schema_role", "")).casefold() in {"levi_relation", "relation"}:
             continue
         name = normalize_space(data.get("name", ""))
@@ -957,15 +987,21 @@ def context_graph_candidates(question_data, graph, limit=40):
         contexts = [normalize_space(ctx) for ctx in data.get("contexts", []) or [] if normalize_space(ctx)]
         context_hit = any(ctx.casefold() != evidence_key for ctx in contexts)
         same_evidence_hit = any(ctx.casefold() == evidence_key for ctx in contexts)
+        relation_peer = bool(data.get("catalog_relation_peer"))
         rows.append({
             "text": name,
-            "source": "context_graph",
+            "source": "corpus_relation_peer" if relation_peer else "context_graph",
             "candidate_answer_type": node_type,
             "corpus_context_hit": context_hit,
             "same_evidence_hit": same_evidence_hit,
             "node_graph_level": data.get("graph_level", ""),
             "node_kind": data.get("node_kind", ""),
             "node_score": data.get("final_score", data.get("score", 0.0)),
+            "catalog_relation_peer": relation_peer,
+            "catalog_relation": data.get("catalog_relation", ""),
+            "catalog_source_context_ids": data.get("catalog_source_context_ids", []),
+            "catalog_peer_subjects": data.get("catalog_peer_subjects", []),
+            "catalog_subject_compatible": data.get("catalog_subject_compatible", False),
         })
         seen.add(key)
         if len(rows) >= limit:
@@ -1124,6 +1160,11 @@ def hard_distractor_profile(question_data, record):
     question_fit = max(0.0, min(1.0, float(record.get("question_fit_similarity", 0.0) or 0.0)))
     evidence_fit = max(0.0, min(1.0, float(record.get("evidence_similarity", 0.0) or 0.0)))
     source_prior = HARD_DISTRACTOR_SOURCE_PRIOR.get(source, 0.12)
+    verified_graph_near_miss = bool(
+        record.get("graph_grounded")
+        and record.get("near_miss")
+        and float(record.get("near_miss_score", 0.0) or 0.0) >= 0.55
+    )
     if record.get("corpus_context_hit"):
         source_prior += 0.04
     if record.get("same_evidence_hit") and requested_difficulty(question_data) == "HARD":
@@ -1167,7 +1208,7 @@ def hard_distractor_profile(question_data, record):
         rejection = "distractor_too_close_to_answer"
     elif granularity < 0.50 and answer_type not in {"DATE_TIME", "NUMBER"}:
         rejection = "distractor_granularity_too_easy"
-    elif score < threshold:
+    elif score < threshold and not verified_graph_near_miss:
         rejection = "distractor_not_plausible_enough"
 
     hardness_value = max(0.0, min(1.0, score))
@@ -1183,6 +1224,7 @@ def hard_distractor_profile(question_data, record):
         "hard_context_overlap": round(float(context_overlap), 4),
         "hard_specificity": round(float(specificity), 4),
         "hard_threshold": round(float(threshold), 4),
+        "verified_graph_near_miss": verified_graph_near_miss,
     }
 
 
@@ -1254,6 +1296,7 @@ def rank_candidates(question_data, records):
             "qwen_emergency_person": 0.045,
             "wikidata": 0.045,
             "context_graph": 0.035,
+            "corpus_relation_peer": 0.09,
             "corpus_graph": 0.035,
             "literal_graph": 0.045,
             "date_offset": 0.05,
@@ -1271,7 +1314,7 @@ def rank_candidates(question_data, records):
             min_answer_sim = 0.08
         if (target_type in {"ORG", "CONCEPT"} or target_type in PUBLICATION_TYPES) and record.get("source") == "qwen_publication":
             min_answer_sim = 0.18
-        if answer_sim < min_answer_sim and record.get("source") not in {"date_offset", "wikidata", "literal_graph", "context_graph", "qwen_emergency", "qwen_emergency_person"}:
+        if answer_sim < min_answer_sim and record.get("source") not in {"date_offset", "wikidata", "literal_graph", "context_graph", "corpus_relation_peer", "qwen_emergency", "qwen_emergency_person"}:
             continue
         if answer_sim > 0.985 or question_sim > 0.985:
             continue
@@ -1311,7 +1354,7 @@ def rank_candidates(question_data, records):
     diversified = []
     for item in ranked:
         src = item["source"]
-        source_limit = {"wordnet": 3, "date_offset": 3, "wikidata": 3, "context_graph": 3, "corpus_graph": 3, "literal_graph": 3, "graph": 3, "qwen": 2, "qwen_person": 3, "qwen_publication": 3, "qwen_emergency": 3, "qwen_emergency_person": 3}.get(src, 2)
+        source_limit = {"wordnet": 3, "date_offset": 3, "wikidata": 3, "context_graph": 3, "corpus_relation_peer": 3, "corpus_graph": 3, "literal_graph": 3, "graph": 3, "qwen": 2, "qwen_person": 3, "qwen_publication": 3, "qwen_emergency": 3, "qwen_emergency_person": 3}.get(src, 2)
         if source_count.get(src, 0) >= source_limit:
             continue
         diversified.append(item)

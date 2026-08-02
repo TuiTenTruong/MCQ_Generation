@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections import Counter
 import csv
+from difflib import SequenceMatcher
 import json
 from pathlib import Path
 import random
@@ -12,15 +13,17 @@ import unicodedata
 
 from .difficulty_labeling import label_alignment_difficulty
 from .qa_graph_alignment import (
+    answer_type_compatible_with_question_cue,
     align_qas_to_graph_result,
     graph_coverage_metrics,
-    make_converged_graph_payload,
-    make_oracle_graph_payload,
     question_derived_relations_allowed,
+    question_answer_type_cue,
+    relation_compatible_with_question,
     relation_provenance_for,
     stable_id,
 )
 from .question_plan import (
+    QUESTION_GENERATION_SYSTEM_PROMPT,
     build_question_plan,
     generator_input_contains_answer,
     generator_input_from_plan,
@@ -29,16 +32,36 @@ from .question_plan import (
 
 
 ANSWER_MARKER = "[ANSWER]"
+SECONDARY_ANSWER_MARKER = "[MASKED]"
 ALLOWED_RELATION_QUALITIES = {"exact", "semantic", "generic_fallback", "manual_required"}
-GENERIC_ORACLE_RELATIONS = {"attribute", "participant", "count", "date", "location"}
-SFT_EXPORT_POLICIES = {"strict", "oracle_assisted"}
+GENERIC_RELATIONS = {"attribute", "participant", "count", "date", "location"}
 LOW_OVERLAP_ALLOWED_RELATIONS = {"alias_of", "death_cause"}
 MIN_SEMANTIC_RELATION_SPECIFICITY_FOR_SFT = 0.50
-MIN_ORACLE_QUESTION_EVIDENCE_OVERLAP_FOR_SFT = 0.05
-MIN_CONVERGED_QUESTION_EVIDENCE_OVERLAP_FOR_SFT = 0.08
 MIN_STRICT_QUESTION_EVIDENCE_OVERLAP_FOR_SFT = 0.20
-STRICT_SFT_GRAPH_ORIGINS = {"raw_extractor_graph", "qa_converged_subgraph"}
-ORACLE_ASSISTED_SFT_GRAPH_ORIGINS = {"raw_extractor_graph", "qa_converged_subgraph", "qa_supervised_oracle"}
+STRICT_SFT_GRAPH_ORIGIN = "raw_extractor_graph"
+STRICT_ARGUMENT_BINDING_RELATIONS = {
+    "alias_of",
+    "born_in",
+    "created_by",
+    "designed_by",
+    "developed_by",
+    "directed_by",
+    "founded_by",
+    "founded_in",
+    "features",
+    "has_occupation",
+    "headquartered_in",
+    "houses",
+    "instance_of",
+    "located_in",
+    "named_after",
+    "origin_location",
+    "plays_for",
+    "produced_by",
+    "recorded_by",
+    "stars_in",
+    "written_by",
+}
 UNRESOLVED_ANSWER_TYPES = {"", "UNKNOWN", "CONCEPT"}
 UNSUPPORTED_SFT_ANSWER_TYPES = {"SPATIAL_RELATION"}
 ALLOWED_DIFFICULTIES = {"EASY", "MEDIUM", "HARD"}
@@ -69,21 +92,83 @@ ALLOWED_QUESTION_TYPES = {
     "WHY_PURPOSE",
 }
 GENERIC_ANCHORS = {
+    "album",
+    "both",
+    "company",
+    "dj",
+    "founded",
+    "second",
+    "shortened",
+    "the court",
     "the company",
+    "the episode",
     "the organization",
     "the group",
     "the album",
     "the band",
+    "the show",
     "this tour",
     "the latter",
     "it",
     "they",
 }
 GENERIC_ANCHOR_WORDS = {
+    "album",
+    "company",
+    "college",
     "distinguishes",
+    "dj",
+    "film",
+    "founded",
+    "headquarters",
+    "movement",
     "reason",
     "reasons",
+    "second",
+    "shortened",
+    "show",
+    "structure",
+    "village",
     "work",
+}
+GENERIC_ANCHOR_HEAD_WORDS = {
+    "album",
+    "artist",
+    "college",
+    "company",
+    "conference",
+    "court",
+    "film",
+    "games",
+    "group",
+    "headquarters",
+    "hospital",
+    "movement",
+    "organization",
+    "physicist",
+    "school",
+    "show",
+    "structure",
+    "team",
+    "village",
+    "work",
+}
+GENERIC_DEMONYM_WORDS = {
+    "american",
+    "australian",
+    "british",
+    "canadian",
+    "chinese",
+    "english",
+    "european",
+    "french",
+    "german",
+    "indian",
+    "italian",
+    "japanese",
+    "mexican",
+    "south",
+    "spanish",
 }
 QUESTION_FOCUS_STOPWORDS = {
     "a", "an", "and", "are", "as", "at", "by", "did", "do", "does", "for",
@@ -95,6 +180,7 @@ QUESTION_FOCUS_CONNECTORS = {
     "and", "de", "del", "der", "di", "la", "le", "of", "the", "van", "von",
 }
 CLAUSE_LIKE_ANCHOR_PATTERN = re.compile(
+    r"^(?:as\s+of|according\s+to)\b|"
     r"\b(?:created|distinguishes|meant|placed|split|superior\s+to|the\s+latter|see\s+above)\b",
     flags=re.IGNORECASE,
 )
@@ -119,7 +205,6 @@ REVIEW_COLUMNS = [
     "answer_start",
     "raw_status",
     "final_status",
-    "oracle_repaired",
     "answer_node",
     "anchor_node",
     "target_relation",
@@ -135,6 +220,7 @@ REVIEW_COLUMNS = [
     "masking_valid",
     "eligible_for_sft",
     "skip_category",
+    "missing_question_focus_spans",
     "warning_reasons",
     "sft_exclusion_reasons",
     "manual_review",
@@ -182,15 +268,87 @@ def _unique_reasons(values):
 
 def normalize_sft_export_policy(value):
     policy = _normalize_text(value or "strict").casefold().replace("-", "_")
-    if policy not in SFT_EXPORT_POLICIES:
-        raise ValueError(
-            f"Unsupported SFT export policy {value!r}; expected one of {sorted(SFT_EXPORT_POLICIES)}."
-        )
-    return policy
+    if policy != "strict":
+        raise ValueError("Only the strict raw-graph SFT export policy is supported.")
+    return "strict"
 
 
 def _canonical_tokens(value):
     return re.findall(r"[^\W_]+", _canonical_text(value), flags=re.UNICODE)
+
+
+def _strip_diacritics(value):
+    normalized = unicodedata.normalize("NFKD", str(value or ""))
+    return "".join(char for char in normalized if not unicodedata.combining(char))
+
+
+def _focus_match_token(value):
+    return _strip_diacritics(_normalize_text(value)).casefold()
+
+
+def _focus_match_tokens(value):
+    tokens = []
+    seen = set()
+    for token in _canonical_tokens(value):
+        folded = _focus_match_token(token)
+        if folded and folded not in seen:
+            seen.add(folded)
+            tokens.append(folded)
+    return tokens
+
+
+def _support_acronyms(value):
+    acronyms = set()
+    text = re.sub(r"[_/|]+", " ", str(value or ""))
+    for segment in re.split(r"[\n\r,;:.()\\[\\]{}\"'`]+", text):
+        words = [
+            _focus_match_token(token)
+            for token in re.findall(r"[^\W_]+", segment, flags=re.UNICODE)
+        ]
+        words = [
+            token
+            for token in words
+            if token and token not in QUESTION_FOCUS_STOPWORDS and token not in QUESTION_FOCUS_CONNECTORS
+        ]
+        for start in range(len(words)):
+            for end in range(start + 2, min(len(words), start + 8) + 1):
+                acronym = "".join(word[:1] for word in words[start:end] if word)
+                if len(acronym) >= 3:
+                    acronyms.add(acronym)
+    return acronyms
+
+
+def _is_acronym_focus_token(raw_token):
+    raw = _normalize_text(raw_token)
+    folded = _focus_match_token(raw)
+    if len(folded) < 3 or len(folded) > 10:
+        return False
+    letters = [char for char in raw if char.isalpha()]
+    return bool(letters and all(char.isupper() for char in letters))
+
+
+def _focus_token_stem(token):
+    token = _focus_match_token(token)
+    for suffix in ("ization", "isation", "ingly", "edly", "ing", "ied", "ies", "ed", "es", "s"):
+        if len(token) >= len(suffix) + 4 and token.endswith(suffix):
+            if suffix == "ies":
+                return token[: -len(suffix)] + "y"
+            if suffix == "ied":
+                return token[: -len(suffix)] + "y"
+            return token[: -len(suffix)]
+    return token
+
+
+def _focus_tokens_close(left, right):
+    if not left or not right:
+        return False
+    if left == right:
+        return True
+    if _focus_token_stem(left) == _focus_token_stem(right):
+        return True
+    if min(len(left), len(right)) < 5:
+        return False
+    return SequenceMatcher(None, left, right).ratio() >= 0.82
 
 
 def _question_evidence_overlap(alignment):
@@ -259,13 +417,19 @@ def _question_focus_spans(question):
     return list(dict.fromkeys(spans))
 
 
-def _support_text_for_question(alignment, generator_input=None):
+def _support_text_for_question(alignment, generator_input=None, include_titles=True):
     generator_input = generator_input or {}
-    support_parts = [
+    support_parts = []
+    if include_titles:
+        support_parts.extend([
+            alignment.get("context_title", ""),
+            alignment.get("title", ""),
+        ])
+    support_parts.extend([
         alignment.get("anchor_text", ""),
         alignment.get("target_relation", ""),
         alignment.get("evidence_sentence", ""),
-    ]
+    ])
     support_parts.extend(_as_list(alignment.get("supporting_evidence_sentences")))
     support_parts.extend(_as_list(alignment.get("masked_evidence")))
     support_parts.extend(_as_list(alignment.get("masked_subgraph")))
@@ -285,15 +449,83 @@ def _support_contains_focus_span(support_text, span):
         return True
     if span_key in support_key:
         return True
-    support_tokens = set(_canonical_tokens(support_text))
-    span_tokens = [
-        token
-        for token in _canonical_tokens(span)
-        if token not in QUESTION_FOCUS_CONNECTORS and token not in QUESTION_FOCUS_STOPWORDS
-    ]
+    support_tokens = set(_focus_match_tokens(support_text))
+    support_acronyms = _support_acronyms(support_text)
+    raw_span_tokens = re.findall(r"[^\W_]+", str(span or ""), flags=re.UNICODE)
+    span_tokens = []
+    for raw_token in raw_span_tokens:
+        token = _focus_match_token(raw_token)
+        if token and token not in QUESTION_FOCUS_CONNECTORS and token not in QUESTION_FOCUS_STOPWORDS:
+            span_tokens.append((token, raw_token))
     if not span_tokens:
         return True
-    return all(token in support_tokens for token in span_tokens)
+    support_stems = {_focus_token_stem(token) for token in support_tokens}
+    hits = 0
+    for token, raw_token in span_tokens:
+        if token in support_tokens or _focus_token_stem(token) in support_stems:
+            hits += 1
+            continue
+        if _is_acronym_focus_token(raw_token) and token in support_acronyms:
+            hits += 1
+            continue
+        if any(_focus_tokens_close(token, support_token) for support_token in support_tokens):
+            hits += 1
+    if hits == len(span_tokens):
+        return True
+    if len(span_tokens) >= 3 and hits >= len(span_tokens) - 1 and hits / len(span_tokens) >= 0.75:
+        return True
+    return False
+
+
+def _has_malformed_support_text(alignment, generator_input=None):
+    generator_input = generator_input or {}
+    values = [
+        alignment.get("anchor_text", ""),
+        alignment.get("evidence_sentence", ""),
+        *_as_list(alignment.get("supporting_evidence_sentences")),
+        *_as_list(generator_input.get("masked_evidence")),
+        *_as_list(generator_input.get("masked_subgraph")),
+    ]
+    for value in values:
+        text = str(value or "")
+        if not text:
+            continue
+        if "\ufffd" in text or re.search(r"(?:Ã.|Â.|â€|â€™|â€œ|â€�)", text):
+            return True
+        if re.search(r"(?:^|\s)[{[]\s*['\"]?\d+['\"]?\s*:", text):
+            return True
+        if re.search(r"<[^>]+\s+object\s+at\s+0x[0-9a-f]+>", text, flags=re.IGNORECASE):
+            return True
+    return False
+
+
+def _support_contains_all_focus_tokens(support_text, span):
+    support_key = _canonical_text(support_text)
+    span_key = _canonical_text(span)
+    if not span_key:
+        return True
+    if span_key in support_key:
+        return True
+    support_tokens = set(_focus_match_tokens(support_text))
+    support_acronyms = _support_acronyms(support_text)
+    raw_span_tokens = re.findall(r"[^\W_]+", str(span or ""), flags=re.UNICODE)
+    span_tokens = []
+    for raw_token in raw_span_tokens:
+        token = _focus_match_token(raw_token)
+        if token and token not in QUESTION_FOCUS_CONNECTORS and token not in QUESTION_FOCUS_STOPWORDS:
+            span_tokens.append((token, raw_token))
+    if not span_tokens:
+        return True
+    support_stems = {_focus_token_stem(token) for token in support_tokens}
+    for token, raw_token in span_tokens:
+        if token in support_tokens or _focus_token_stem(token) in support_stems:
+            continue
+        if _is_acronym_focus_token(raw_token) and token in support_acronyms:
+            continue
+        if any(_focus_tokens_close(token, support_token) for support_token in support_tokens):
+            continue
+        return False
+    return True
 
 
 def missing_question_focus_spans(alignment, generator_input=None):
@@ -307,6 +539,27 @@ def missing_question_focus_spans(alignment, generator_input=None):
         if span_tokens and span_tokens <= answer_tokens:
             continue
         if not _support_contains_focus_span(support_text, span):
+            missing.append(span)
+    return missing
+
+
+def comparison_focus_missing_from_support(alignment, generator_input=None):
+    if _canonical_text(alignment.get("hotpotqa_type", "")) != "comparison":
+        return []
+    question = alignment.get("target_question", alignment.get("question", ""))
+    answer = alignment.get("answer", "")
+    answer_tokens = set(_canonical_tokens(answer))
+    support_text = _support_text_for_question(
+        alignment,
+        generator_input=generator_input,
+        include_titles=False,
+    )
+    missing = []
+    for span in _question_focus_spans(question):
+        span_tokens = set(_canonical_tokens(span))
+        if span_tokens and span_tokens <= answer_tokens:
+            continue
+        if not _support_contains_all_focus_tokens(support_text, span):
             missing.append(span)
     return missing
 
@@ -433,6 +686,44 @@ def _rebase_unicode_evidence_span(original, alignment):
         span["local_answer_end"] = rebased_end
 
 
+def _canonicalize_registered_relation_fields(item):
+    relation = _normalize_text(item.get("target_relation", ""))
+    if not relation:
+        return item
+    from .pipeline_config import canonical_relation
+
+    info = canonical_relation(relation)
+    if not info.get("mcq_enabled"):
+        return item
+    canonical = _normalize_text(info.get("canonical_relation", "")) or relation
+    observed = _normalize_text(item.get("observed_target_relation", "")) or relation
+    item["observed_target_relation"] = observed
+    item["target_relation"] = canonical
+    item["canonical_relation"] = canonical
+
+    def canonicalize_path(path):
+        if not isinstance(path, (list, tuple)) or len(path) < 3:
+            return path
+        path = list(path)
+        path_info = canonical_relation(path[1])
+        if path_info.get("mcq_enabled") and path_info.get("canonical_relation") == canonical:
+            path[1] = canonical
+        return path
+
+    item["supporting_path"] = [
+        canonicalize_path(path) for path in _as_list(item.get("supporting_path"))
+    ]
+    for candidate in _as_list(item.get("supporting_path_candidates")):
+        if isinstance(candidate, dict):
+            candidate_info = canonical_relation(candidate.get("target_relation", ""))
+            if candidate_info.get("mcq_enabled"):
+                candidate["target_relation"] = candidate_info.get(
+                    "canonical_relation",
+                    candidate.get("target_relation", ""),
+                )
+    return item
+
+
 def _prepare_alignment_for_export(alignment):
     """Normalize text and strip aliases that are unsafe before masking begins."""
     original = dict(alignment)
@@ -443,7 +734,7 @@ def _prepare_alignment_for_export(alignment):
     item["answer_aliases"] = aliases
     item["rejected_mask_aliases"] = rejected_aliases
     item["unicode_normalized"] = unicode_normalized
-    return item
+    return _canonicalize_registered_relation_fields(item)
 
 
 def _number_word(value):
@@ -469,6 +760,15 @@ def _normalize_target_question(alignment, plan_dict):
     reasons = []
     answer_type = _normalize_text(plan_dict.get("answer_type", alignment.get("answer_type", ""))).upper()
     direction = _canonical_text(alignment.get("relation_direction", "")).replace(" ", "_")
+
+    repaired = re.sub(r"\bthe only that\b", "the only one that", question, flags=re.IGNORECASE)
+    if repaired != question:
+        question = repaired
+        reasons.append("missing_only_one_head")
+    repaired = re.sub(r"\bheadquarted\b", "headquartered", question, flags=re.IGNORECASE)
+    if repaired != question:
+        question = repaired
+        reasons.append("headquartered_spelling")
 
     if (
         answer_type == "ACADEMIC_FIELD"
@@ -505,17 +805,13 @@ def infer_relation_quality(alignment):
     relation = _canonical_text(alignment.get("target_relation", "")).replace(" ", "_")
     if not relation:
         return "manual_required"
-    if alignment.get("oracle_repaired"):
-        if relation in GENERIC_ORACLE_RELATIONS:
-            return "generic_fallback"
-        return "semantic"
     return "exact"
 
 
 def is_specific_anchor(alignment):
     for key in ("anchor_is_specific", "anchor_specific"):
-        if key in alignment and alignment.get(key) is not None:
-            return bool(alignment.get(key))
+        if key in alignment and alignment.get(key) is False:
+            return False
     raw_anchor = _normalize_text(alignment.get("anchor_text", ""))
     anchor = raw_anchor.casefold()
     answer = _canonical_text(alignment.get("answer", ""))
@@ -526,6 +822,19 @@ def is_specific_anchor(alignment):
     words = re.findall(r"[^\W_]+", raw_anchor, flags=re.UNICODE)
     if len(words) == 1 and anchor in GENERIC_ANCHOR_WORDS:
         return False
+    if re.match(r"^(?:a|an|the)\b", anchor):
+        identifying_words = [
+            word
+            for word in words[1:]
+            if word[:1].isupper()
+            and word.casefold() not in GENERIC_DEMONYM_WORDS
+            and word.casefold() not in GENERIC_ANCHOR_HEAD_WORDS
+        ]
+        if (
+            any(word.casefold() in GENERIC_ANCHOR_HEAD_WORDS for word in words)
+            and not identifying_words
+        ):
+            return False
     if len(words) > 12 or CLAUSE_LIKE_ANCHOR_PATTERN.search(raw_anchor):
         return False
     if re.match(
@@ -584,18 +893,6 @@ def semantic_relation_confidence_ok(alignment, confidence):
         relation_question_overlap = float(components.get("relation_question_overlap", 0.0))
         entity_specificity = float(components.get("entity_specificity", 0.0))
         generic_anchor_penalty = float(components.get("generic_anchor_penalty", 0.0))
-        if (
-            alignment.get("graph_origin") == "qa_converged_subgraph"
-            and confidence >= 0.58
-            and answer_alignment >= 0.95
-            and evidence_grounding >= 0.70
-            and entity_specificity >= 0.52
-            and generic_anchor_penalty <= 0
-        ):
-            relation_specificity = float(alignment.get("relation_specificity_score", 0.0))
-            alignment_score = float(alignment.get("alignment_score", 0.0))
-            if relation_specificity >= 0.45 and alignment_score >= 0.85:
-                return True
         if evidence_grounding < 0.95:
             return False
         if answer_alignment < 0.80:
@@ -645,74 +942,223 @@ def semantic_relation_quality_gate_reasons(alignment):
         overlap = float(features.get("question_evidence_token_overlap", 1.0))
     except (TypeError, ValueError):
         overlap = 1.0
-    relation = _canonical_text(alignment.get("target_relation", "")).replace(" ", "_")
-    if relation not in LOW_OVERLAP_ALLOWED_RELATIONS:
-        graph_origin = _normalize_text(alignment.get("graph_origin", ""))
-        if (
-            graph_origin == "qa_converged_subgraph"
-            and overlap < MIN_CONVERGED_QUESTION_EVIDENCE_OVERLAP_FOR_SFT
-        ):
-            reasons.append("low_question_evidence_overlap")
-        elif (
-            graph_origin == "qa_supervised_oracle"
-            and overlap < MIN_ORACLE_QUESTION_EVIDENCE_OVERLAP_FOR_SFT
-        ):
-            reasons.append("low_question_evidence_overlap")
     return _unique_reasons(reasons)
 
 
-def strict_sft_gate_reasons(alignment, generator_input=None, export_policy="strict"):
-    """Keep production SFT rows tied to the requested graph-support policy."""
-    export_policy = normalize_sft_export_policy(export_policy)
+def dynamic_evidence_frame_gate_reasons(alignment):
+    """Additional grounding checks for open relations promoted from raw edges.
+
+    Dynamic relations are useful coverage only when named question focus is
+    present in the supporting evidence rather than only in a page title.  The
+    relation particle itself is checked in ``relation_compatible_with_question``;
+    this layer keeps the grounding provenance explicit without requiring a
+    temporal/event anchor to duplicate every word in the question.
+    """
+    if not bool(alignment.get("dynamic_evidence_relation")):
+        return []
+    if _normalize_text(alignment.get("relation_source", "")) != "raw_evidence_frame_projection":
+        return ["dynamic_evidence_relation_untrusted_source"]
+
+    question = alignment.get("target_question", alignment.get("question", ""))
     reasons = []
+    evidence_parts = [
+        _normalize_text(value)
+        for value in [
+            *_as_list(alignment.get("supporting_evidence_sentences")),
+            alignment.get("evidence_sentence", ""),
+        ]
+        if _normalize_text(value)
+    ]
+    evidence_text = " ".join(dict.fromkeys(evidence_parts))
+    answer_tokens = set(_canonical_tokens(alignment.get("answer", "")))
+    for span in _question_focus_spans(question):
+        span_tokens = set(_canonical_tokens(span))
+        if span_tokens and span_tokens <= answer_tokens:
+            continue
+        if not _support_contains_all_focus_tokens(evidence_text, span):
+            reasons.append("dynamic_evidence_question_focus_missing")
+            break
+    return _unique_reasons(reasons)
+
+
+def compositional_query_gate_reasons(alignment):
+    """Validate a graph-derived relation composition without a synthetic label."""
+
+    from .pipeline_config import canonical_relation
+
+    paths = [
+        list(path[:3])
+        for path in _as_list(alignment.get("supporting_path"))
+        if isinstance(path, (list, tuple)) and len(path) >= 3
+    ]
+    reasons = []
+    if len(paths) < 2 or len(_as_list(alignment.get("supporting_edge_ids"))) < 2:
+        reasons.append("compositional_query_requires_two_facts")
+    if alignment.get("supporting_subgraph_connected") is False:
+        reasons.append("compositional_query_disconnected")
+    answer = alignment.get("answer", "")
+    answer_incident_paths = [
+        path for path in paths
+        if _answer_matches_path_endpoint(answer, path[0], alignment)
+        or _answer_matches_path_endpoint(answer, path[2], alignment)
+    ]
+    intersection_composition = len(answer_incident_paths) >= 2
+    if (
+        paths
+        and not intersection_composition
+        and not _answer_matches_path_endpoint(answer, paths[-1][2], alignment)
+    ):
+        reasons.append("compositional_answer_not_final_endpoint")
+    anchor = _normalize_text(alignment.get("anchor_text", ""))
+    if paths and anchor and _canonical_text(anchor) != _canonical_text(paths[0][0]):
+        reasons.append("compositional_anchor_not_root_endpoint")
+
+    relations = [_canonical_relation_id(path[1]) for path in paths]
+    if any(not canonical_relation(relation).get("mcq_enabled") for relation in relations):
+        reasons.append("compositional_path_has_unregistered_relation")
+    declared_relations = [
+        _canonical_relation_id(value)
+        for value in _as_list(alignment.get("reasoning_relations"))
+    ]
+    if declared_relations and declared_relations != relations:
+        reasons.append("compositional_relation_sequence_mismatch")
+
+    question = alignment.get("target_question", alignment.get("question", ""))
+    if relations and not any(
+        relation_compatible_with_question(
+            relation,
+            question,
+            relation_direction="answer_is_object",
+            observed_predicate=relation,
+        )
+        for relation in relations
+    ):
+        reasons.append("compositional_question_intent_mismatch")
+    if not alignment.get("supporting_provenance_complete"):
+        reasons.append("compositional_provenance_incomplete")
+    return _unique_reasons(reasons)
+
+
+def strict_sft_gate_reasons(
+    alignment,
+    generator_input=None,
+    export_policy="strict",
+    *,
+    require_raw_graph_origin=True,
+):
+    """Reject rows that do not satisfy the strict SFT evidence contract.
+
+    ``require_raw_graph_origin`` is disabled only by seed preflight. That stage
+    checks whether an answer-bearing sentence has an extractable relation; the
+    final exported SFT row always keeps the default and must come from the raw
+    inference graph.
+    """
+    normalize_sft_export_policy(export_policy)
+    generator_input = generator_input or {}
+    reasons = []
+    compositional_query = bool(alignment.get("compositional_query"))
     raw_status = _canonical_text(alignment.get("raw_status", alignment.get("status", ""))).replace(" ", "_")
 
     graph_origin = _normalize_text(alignment.get("graph_origin", ""))
-    pre_convergence_origin = _normalize_text(alignment.get("pre_convergence_graph_origin", ""))
-    if export_policy == "strict":
-        if raw_status and raw_status != "aligned":
-            reasons.append("raw_alignment_not_clean")
-        if (
-            bool(alignment.get("oracle_repaired"))
-            or graph_origin == "qa_supervised_oracle"
-            or pre_convergence_origin == "qa_supervised_oracle"
-        ):
-            reasons.append("oracle_repaired_graph")
-        if graph_origin and graph_origin not in STRICT_SFT_GRAPH_ORIGINS:
-            reasons.append("unsupported_graph_origin")
-    elif graph_origin and graph_origin not in ORACLE_ASSISTED_SFT_GRAPH_ORIGINS:
+    if raw_status and raw_status != "aligned":
+        reasons.append("raw_alignment_not_clean")
+    if (
+        require_raw_graph_origin
+        and graph_origin
+        and graph_origin != STRICT_SFT_GRAPH_ORIGIN
+    ):
         reasons.append("unsupported_graph_origin")
 
     overlap = _question_evidence_overlap(alignment)
-    min_overlap = (
-        MIN_STRICT_QUESTION_EVIDENCE_OVERLAP_FOR_SFT
-        if export_policy == "strict"
-        else MIN_ORACLE_QUESTION_EVIDENCE_OVERLAP_FOR_SFT
-    )
     relation = _canonical_text(alignment.get("target_relation", "")).replace(" ", "_")
     if (
         overlap is not None
-        and overlap < min_overlap
+        and overlap < MIN_STRICT_QUESTION_EVIDENCE_OVERLAP_FOR_SFT
         and relation not in LOW_OVERLAP_ALLOWED_RELATIONS
     ):
         reasons.append("low_question_evidence_overlap")
 
-    if export_policy == "strict":
+    if alignment.get("supporting_subgraph_connected") is False:
+        reasons.append("supporting_subgraph_disconnected")
+    if alignment.get("supporting_evidence_complete") is False:
+        reasons.append("supporting_evidence_incomplete")
+    if alignment.get("supporting_title_coverage_complete") is False:
+        reasons.append("supporting_title_coverage_incomplete")
+    if _has_malformed_support_text(alignment, generator_input=generator_input):
+        reasons.append("malformed_support_text")
+    if not compositional_query and not _relation_answer_slot_type_compatible(alignment):
+        reasons.append("answer_type_relation_slot_mismatch")
+    if not compositional_query and not _relation_anchor_slot_type_compatible(alignment):
+        reasons.append("anchor_type_relation_slot_mismatch")
+    if compositional_query:
+        reasons.extend(compositional_query_gate_reasons(alignment))
+    elif relation and not relation_compatible_with_question(
+        relation,
+        alignment.get("target_question", alignment.get("question", "")),
+        relation_direction=alignment.get("relation_direction", ""),
+        observed_predicate=alignment.get("observed_target_relation", relation),
+        dynamic_evidence_relation=bool(alignment.get("dynamic_evidence_relation")),
+    ):
+        reasons.append("question_relation_intent_mismatch")
+    reasons.extend(dynamic_evidence_frame_gate_reasons(alignment))
+    cue_type, cue_confidence = question_answer_type_cue(
+        alignment.get("target_question", alignment.get("question", ""))
+    )
+    if (
+        cue_type
+        and cue_confidence >= 0.88
+        and not answer_type_compatible_with_question_cue(
+            alignment.get("answer_type", ""),
+            cue_type,
+        )
+    ):
+        reasons.append("answer_type_question_cue_mismatch")
+    if _target_relation_paths(alignment):
+        if not _alignment_direction_matches_supporting_path(alignment):
+            reasons.append("answer_direction_path_mismatch")
+        elif not _alignment_relation_arguments_supported(alignment):
+            reasons.append("relation_argument_evidence_mismatch")
+
+    try:
+        title_masked_occurrences = int(generator_input.get("context_title_masked_occurrences", 0) or 0)
+    except (TypeError, ValueError):
+        title_masked_occurrences = 0
+    if title_masked_occurrences:
+        if not _title_masked_relation_has_evidence_support(alignment):
+            reasons.append("title_answer_collision_relation_unsupported")
+
+    has_question_support = bool(
+        _as_list(alignment.get("supporting_path"))
+        or _normalize_text(alignment.get("anchor_text", ""))
+        or _normalize_text(alignment.get("evidence_sentence", ""))
+    )
+    if has_question_support:
         missing_focus = missing_question_focus_spans(alignment, generator_input=generator_input)
+        alignment["missing_question_focus_spans"] = missing_focus
         if missing_focus:
             reasons.append("question_focus_missing_from_support")
+        comparison_missing_focus = comparison_focus_missing_from_support(
+            alignment,
+            generator_input=generator_input,
+        )
+        alignment["comparison_focus_missing_spans"] = comparison_missing_focus
+        if comparison_missing_focus:
+            reasons.append("comparison_focus_missing_from_support")
+    else:
+        alignment["missing_question_focus_spans"] = []
+        alignment["comparison_focus_missing_spans"] = []
     return _unique_reasons(reasons)
 
 
 def _accepts_resolved_concept_answer(alignment, relation_quality):
     if relation_quality not in {"exact", "semantic"}:
         return False
-    if alignment.get("graph_origin") not in {"qa_converged_subgraph", "qa_supervised_oracle", "raw_extractor_graph"}:
+    if alignment.get("graph_origin") != STRICT_SFT_GRAPH_ORIGIN:
         return False
     answer = _normalize_text(alignment.get("answer", ""))
     if len(answer) < 3 or not any(char.isalnum() for char in answer):
         return False
-    if _normalize_text(alignment.get("target_relation", "")).casefold() in GENERIC_ORACLE_RELATIONS:
+    if _normalize_text(alignment.get("target_relation", "")).casefold() in GENERIC_RELATIONS:
         return False
     return True
 
@@ -747,7 +1193,7 @@ def requested_training_difficulty(alignment, graph_difficulty):
 
 
 def validate_generator_masking(alignment, generator_input):
-    """Validate legacy masking conservatively without changing the masking implementation."""
+    """Validate one gold marker plus safely scrubbed auxiliary evidence."""
     evidence_lines = [str(value) for value in _as_list(generator_input.get("masked_evidence"))]
     graph_lines = [str(value) for value in _as_list(generator_input.get("masked_subgraph"))]
     masked_evidence = "\n".join(evidence_lines)
@@ -787,8 +1233,13 @@ def validate_generator_masking(alignment, generator_input):
     )
     if not evidence_contains_answer:
         reasons.append("evidence_answer_span_missing")
-    if evidence_occurrences == 1 and original_evidence and answer:
-        restored = masked_evidence.replace(ANSWER_MARKER, answer, 1)
+    if (
+        evidence_occurrences == 1
+        and original_evidence
+        and answer
+        and evidence_lines
+    ):
+        restored = evidence_lines[0].replace(ANSWER_MARKER, answer, 1)
         if _canonical_text(restored) != _canonical_text(original_evidence):
             reasons.append("masked_evidence_span_mismatch")
 
@@ -809,6 +1260,568 @@ def validate_generator_masking(alignment, generator_input):
     }
 
 
+RELATION_EVIDENCE_TOKEN_STOPWORDS = {
+    "about",
+    "after",
+    "and",
+    "are",
+    "before",
+    "being",
+    "been",
+    "for",
+    "from",
+    "has",
+    "have",
+    "into",
+    "that",
+    "the",
+    "this",
+    "was",
+    "were",
+    "with",
+}
+INSTANCE_TYPE_WORDS = {
+    "actor",
+    "actress",
+    "album",
+    "artist",
+    "author",
+    "band",
+    "book",
+    "city",
+    "club",
+    "company",
+    "composer",
+    "country",
+    "director",
+    "film",
+    "goaltender",
+    "group",
+    "league",
+    "magazine",
+    "musician",
+    "novel",
+    "organization",
+    "organisation",
+    "person",
+    "player",
+    "producer",
+    "publication",
+    "singer",
+    "song",
+    "team",
+    "writer",
+}
+CREATION_RELATIONS = {
+    "created_by",
+    "written_by",
+    "directed_by",
+    "produced_by",
+    "composed_by",
+    "designed_by",
+    "invented_by",
+    "founded_by",
+    "discovered_by",
+}
+RELATION_PASSIVE_BY_VERBS = {
+    "created_by": ("created", "made", "painted", "drawn", "illustrated"),
+    "written_by": ("written", "authored", "penned", "co-written"),
+    "directed_by": ("directed", "co-directed"),
+    "produced_by": ("produced", "co-produced"),
+    "composed_by": ("composed",),
+    "designed_by": ("designed",),
+    "invented_by": ("invented", "patented"),
+    "founded_by": ("founded", "established", "co-founded"),
+    "discovered_by": ("discovered", "identified"),
+    "developed_by": ("developed", "built", "constructed"),
+}
+RELATION_ACTIVE_VERBS = {
+    "created_by": ("created", "made", "painted", "drew", "illustrated"),
+    "written_by": ("wrote", "authored", "penned", "co-wrote"),
+    "directed_by": ("directed", "co-directed"),
+    "produced_by": ("produced", "co-produced"),
+    "composed_by": ("composed",),
+    "designed_by": ("designed",),
+    "invented_by": ("invented", "patented"),
+    "founded_by": ("founded", "established", "co-founded"),
+    "discovered_by": ("discovered", "identified"),
+    "developed_by": ("developed", "built", "constructed"),
+}
+CREATION_CREDIT_ROLES = (
+    "animator",
+    "artist",
+    "author",
+    "composer",
+    "designer",
+    "director",
+    "filmmaker",
+    "illustrator",
+    "painter",
+    "producer",
+    "writer",
+)
+RELATION_TYPE_ALIASES = {
+    "GPE": "LOCATION",
+    "LOC": "LOCATION",
+    "FAC": "FACILITY",
+    "ORG": "ORGANIZATION",
+    "DATE": "DATE_TIME",
+    "TIME": "DATE_TIME",
+    "CARDINAL": "NUMBER",
+    "QUANTITY": "NUMBER",
+    "PERCENT": "NUMBER",
+    "MONEY": "NUMBER",
+    "NORP": "LOCATION",
+}
+NAMED_ENTITY_ANSWER_TYPES = {
+    "DATE_TIME",
+    "FACILITY",
+    "LOCATION",
+    "ORGANIZATION",
+    "PERSON",
+    "WORK_OF_ART",
+}
+
+
+def _relation_evidence_text(alignment):
+    return _normalize_text(alignment.get("evidence_sentence", ""))
+
+
+def _relation_support_tokens(*values):
+    tokens = set()
+    for value in values:
+        for token in _focus_match_tokens(str(value or "").replace("_", " ")):
+            stem = _focus_token_stem(token)
+            if len(stem) >= 3 and stem not in RELATION_EVIDENCE_TOKEN_STOPWORDS:
+                tokens.add(stem)
+    return tokens
+
+
+def _relation_text_has_token_support(alignment, evidence):
+    relation_tokens = _relation_support_tokens(
+        alignment.get("observed_target_relation", ""),
+        alignment.get("target_relation", ""),
+        alignment.get("canonical_relation", ""),
+    )
+    evidence_tokens = _relation_support_tokens(evidence)
+    return bool(relation_tokens & evidence_tokens)
+
+
+def _regex_alt(values):
+    return "|".join(re.escape(value).replace(r"\ ", r"\s+") for value in values)
+
+
+def _phrase_spans(text, phrase):
+    text = str(text or "")
+    phrase = _normalize_text(phrase)
+    if not text or not phrase:
+        return []
+    return [
+        match.span()
+        for match in re.finditer(rf"(?<!\w){re.escape(phrase)}(?!\w)", text, flags=re.IGNORECASE)
+    ]
+
+
+def _phrases_close(text, left, right, max_chars=180):
+    if not left or not right:
+        return False
+    for left_start, left_end in _phrase_spans(text, left):
+        for right_start, right_end in _phrase_spans(text, right):
+            gap = max(right_start - left_end, left_start - right_end, 0)
+            if gap <= max_chars:
+                return True
+    return False
+
+
+def _normalized_relation_answer_type(value):
+    value = _normalize_text(value).upper()
+    return RELATION_TYPE_ALIASES.get(value, value)
+
+
+def _type_matches_relation_slot(answer_type, expected_types):
+    answer_type = _normalized_relation_answer_type(answer_type)
+    expected = {_normalized_relation_answer_type(value) for value in expected_types or []}
+    if not answer_type or answer_type in UNRESOLVED_ANSWER_TYPES or not expected:
+        return True
+    if answer_type in expected:
+        return True
+    if "ENTITY" in expected:
+        return answer_type not in {"DATE_TIME", "NUMBER"}
+    if "CONCEPT" in expected:
+        return answer_type not in NAMED_ENTITY_ANSWER_TYPES
+    if answer_type == "FACILITY" and "LOCATION" in expected:
+        return True
+    if answer_type == "BODY_OF_WATER" and "LOCATION" in expected:
+        return True
+    if answer_type == "PERCENT" and "NUMBER" in expected:
+        return True
+    return False
+
+
+def _relation_answer_slot_type_compatible(alignment):
+    from .pipeline_config import canonical_relation
+
+    relation = _normalize_text(alignment.get("target_relation", ""))
+    if not relation:
+        return True
+    info = canonical_relation(relation)
+    if not info.get("mcq_enabled"):
+        return True
+    direction = _canonical_text(alignment.get("relation_direction", "")).replace(" ", "_")
+
+    if direction == "answer_is_subject":
+        expected = info.get("relation_domain", [])
+    elif direction == "answer_is_object":
+        expected = info.get("relation_range", [])
+    else:
+        return True
+    return _type_matches_relation_slot(alignment.get("answer_type", ""), expected)
+
+
+def _relation_anchor_slot_type_compatible(alignment):
+    from .pipeline_config import canonical_relation
+
+    relation = _normalize_text(alignment.get("target_relation", ""))
+    if not relation:
+        return True
+    info = canonical_relation(relation)
+    if not info.get("mcq_enabled"):
+        return True
+    direction = _canonical_text(alignment.get("relation_direction", "")).replace(" ", "_")
+    if direction == "answer_is_subject":
+        expected = info.get("relation_range", [])
+    elif direction == "answer_is_object":
+        expected = info.get("relation_domain", [])
+    else:
+        return True
+    anchor_type = _normalized_relation_answer_type(alignment.get("anchor_type", ""))
+    if anchor_type and anchor_type not in UNRESOLVED_ANSWER_TYPES:
+        return _type_matches_relation_slot(anchor_type, expected)
+    normalized_expected = {
+        _normalized_relation_answer_type(value)
+        for value in expected or []
+    }
+    if not normalized_expected or normalized_expected & {"CONCEPT", "ENTITY"}:
+        return True
+
+    anchor = _normalize_text(alignment.get("anchor_text", ""))
+    anchor_key = anchor.casefold()
+    lexical_patterns = {
+        "WORK_OF_ART": (
+            r"\b(?:album|book|episode|film|movie|novel|painting|play|poem|"
+            r"series|show|song|work)\b"
+        ),
+        "ORGANIZATION": (
+            r"\b(?:association|band|club|college|company|conference|council|"
+            r"foundation|group|organization|school|team|university)\b"
+        ),
+        "PERSON": (
+            r"\b(?:actor|actress|artist|author|composer|director|engineer|"
+            r"founder|physicist|player|president|producer|singer|writer)\b"
+        ),
+        "LOCATION": (
+            r"\b(?:borough|city|country|county|island|location|province|"
+            r"region|state|town|village)\b"
+        ),
+        "FACILITY": r"\b(?:airport|arena|building|hospital|stadium|station|venue)\b",
+    }
+    if any(
+        expected_type in normalized_expected
+        and re.search(pattern, anchor_key, flags=re.IGNORECASE)
+        for expected_type, pattern in lexical_patterns.items()
+    ):
+        return True
+    content_words = [
+        word for word in re.findall(r"[^\W_]+", anchor, flags=re.UNICODE)
+        if word.casefold() not in {"a", "an", "the", "of", "and"}
+    ]
+    return bool(
+        content_words
+        and len(content_words) <= 8
+        and all(word[:1].isupper() or word.isupper() or word.isdigit() for word in content_words)
+    )
+
+
+def _canonical_relation_id(value):
+    from .pipeline_config import canonical_relation
+
+    info = canonical_relation(value)
+    if info.get("relation_registered"):
+        return _normalize_text(info.get("canonical_relation", "")).casefold().replace(" ", "_")
+    return _normalize_text(value).casefold().replace(" ", "_")
+
+
+def _answer_matches_path_endpoint(answer, endpoint, alignment=None):
+    answer = _normalize_text(answer)
+    endpoint = _normalize_text(endpoint)
+    if not answer or not endpoint:
+        return False
+    aliases = [
+        _normalize_text(value)
+        for value in _as_list((alignment or {}).get("answer_aliases"))
+        if _normalize_text(value)
+    ]
+    if any(_canonical_text(alias) == _canonical_text(endpoint) for alias in aliases):
+        return True
+    if not _contains_phrase(endpoint, answer) and _canonical_text(answer) != _canonical_text(endpoint):
+        return False
+    if _canonical_text(answer) == _canonical_text(endpoint):
+        return True
+
+    answer_tokens = _canonical_tokens(answer)
+    endpoint_tokens = _canonical_tokens(endpoint)
+    if (
+        len(endpoint_tokens) > len(answer_tokens) + 3
+        or re.search(r"\b(?:and|or)\b", endpoint, flags=re.IGNORECASE)
+    ):
+        return False
+
+    span = (alignment or {}).get("evidence_answer_span", {}) or {}
+    if not span.get("valid"):
+        return True
+    evidence = _normalize_text(
+        span.get("evidence_text", "")
+        or span.get("processed_evidence", "")
+        or (alignment or {}).get("evidence_sentence", "")
+    )
+    try:
+        answer_start = int(span.get("local_answer_start"))
+        answer_end = int(span.get("local_answer_end"))
+    except (TypeError, ValueError):
+        return False
+    return any(
+        start <= answer_start and answer_end <= end
+        for start, end in _phrase_spans(evidence, endpoint)
+    )
+
+
+def _target_relation_paths(alignment):
+    target_relation = _canonical_relation_id(alignment.get("target_relation", ""))
+    paths = []
+    for path in _as_list(alignment.get("supporting_path")):
+        if not isinstance(path, (list, tuple)) or len(path) < 3:
+            continue
+        if _canonical_relation_id(path[1]) != target_relation:
+            continue
+        paths.append([_normalize_text(path[0]), target_relation, _normalize_text(path[2])])
+    return paths
+
+
+def _alignment_direction_matches_supporting_path(alignment):
+    paths = _target_relation_paths(alignment)
+    if not paths:
+        return False
+    answer = alignment.get("answer", "")
+    direction = _canonical_text(alignment.get("relation_direction", "")).replace(" ", "_")
+    if direction == "answer_is_subject":
+        return any(_answer_matches_path_endpoint(answer, path[0], alignment) for path in paths)
+    if direction == "answer_is_object":
+        return any(_answer_matches_path_endpoint(answer, path[2], alignment) for path in paths)
+    return False
+
+
+def _alignment_relation_arguments_supported(alignment):
+    relation = _canonical_relation_id(alignment.get("target_relation", ""))
+    if relation not in STRICT_ARGUMENT_BINDING_RELATIONS:
+        return True
+    from .semantic_validation import relation_evidence_support
+
+    answer = alignment.get("answer", "")
+    answer_type = alignment.get("answer_type", "")
+    direction = _canonical_text(alignment.get("relation_direction", "")).replace(" ", "_")
+    evidence_values = [
+        _normalize_text(value)
+        for value in [
+            alignment.get("evidence_sentence", ""),
+            *_as_list(alignment.get("supporting_evidence_sentences")),
+        ]
+        if _normalize_text(value)
+    ]
+    for subject, predicate, obj in _target_relation_paths(alignment):
+        endpoint = subject if direction == "answer_is_subject" else obj
+        if not _answer_matches_path_endpoint(answer, endpoint, alignment):
+            continue
+        for evidence in evidence_values:
+            triple = {
+                "subject": subject,
+                "predicate": predicate,
+                "object": obj,
+                "evidence": evidence,
+            }
+            if direction == "answer_is_subject":
+                triple["subject_type"] = answer_type
+                triple["object_type"] = alignment.get("anchor_type", "")
+            elif direction == "answer_is_object":
+                triple["object_type"] = answer_type
+                triple["subject_type"] = alignment.get("anchor_type", "")
+            supported, _, _ = relation_evidence_support(triple)
+            if supported:
+                return True
+    return False
+
+
+def _looks_like_instance_type(value):
+    raw = _normalize_text(value)
+    key_tokens = set(_focus_match_tokens(raw))
+    if key_tokens & INSTANCE_TYPE_WORDS:
+        return True
+    if re.match(r"^(?:a|an|the|former|current|first|second|third|[a-z]+-[a-z]+)\b", raw):
+        return True
+    words = re.findall(r"[^\W_]+", raw, flags=re.UNICODE)
+    if not words:
+        return False
+    properish = [
+        word
+        for word in words
+        if word[:1].isupper()
+        and _focus_match_token(word) not in QUESTION_FOCUS_CONNECTORS
+    ]
+    return len(properish) < len(words)
+
+
+def _creation_relation_has_answer_support(relation, evidence, answer):
+    if not answer:
+        return False
+    answer_pattern = re.escape(answer)
+    role_alt = _regex_alt(CREATION_CREDIT_ROLES)
+    passive_verbs = RELATION_PASSIVE_BY_VERBS.get(relation, ())
+    if passive_verbs:
+        passive_alt = _regex_alt(passive_verbs)
+        if re.search(
+            rf"\b(?:{passive_alt})\s+by\s+(?:(?:{role_alt})\s+)?{answer_pattern}\b",
+            evidence,
+            flags=re.IGNORECASE,
+        ):
+            return True
+
+    active_verbs = RELATION_ACTIVE_VERBS.get(relation, ())
+    if active_verbs:
+        active_alt = _regex_alt(active_verbs)
+        if re.search(
+            rf"\b{answer_pattern}\b(?:\s*,\s*(?:a|an|the)\s+[^,.;]{{1,80}}\s*,)?\s+"
+            rf"(?:{active_alt})\b",
+            evidence,
+            flags=re.IGNORECASE,
+        ):
+            return True
+
+    if relation in {"created_by", "written_by"} and re.search(
+        rf"\bby\s+(?:(?:writer|artist|author|illustrator|painter)\s+)?{answer_pattern}\b",
+        evidence,
+        flags=re.IGNORECASE,
+    ):
+        return True
+
+    if relation == "created_by" and re.search(
+        rf"\b{answer_pattern}(?:'|\u2019)s\s+"
+        rf"(?:(?:first|second|third|fourth|debut|solo|studio|artist)\s+){{0,5}}"
+        rf"(?:album|ep|single|book|novel|film|movie|play|song|work)\b",
+        evidence,
+        flags=re.IGNORECASE,
+    ):
+        return True
+
+    if relation == "created_by" and re.search(
+        rf"\b(?:artist|painter|illustrator)\s+{answer_pattern}\s+executed\b",
+        evidence,
+        flags=re.IGNORECASE,
+    ):
+        return True
+
+    return False
+
+
+def _alias_relation_has_support(evidence, answer, anchor):
+    if not answer or not anchor:
+        return False
+    answer_pattern = re.escape(answer)
+    anchor_pattern = re.escape(anchor)
+    alias_cues = (
+        r"known\s+as|commonly\s+known\s+as|also\s+known\s+as|called|meaning|means|"
+        r"translated?\s+as|translates?\s+to|referred\s+to\s+as|nickname|"
+        r"abbreviation|acronym|stand(?:s)?\s+for"
+    )
+    parenthetical_patterns = (
+        rf"\b{answer_pattern}\b\s*\([^)]{{0,160}}\b{anchor_pattern}\b[^)]{{0,160}}\)",
+        rf"\b{anchor_pattern}\b\s*\([^)]{{0,160}}\b{answer_pattern}\b[^)]{{0,160}}\)",
+    )
+    if any(re.search(pattern, evidence, flags=re.IGNORECASE) for pattern in parenthetical_patterns):
+        return True
+    cue_patterns = (
+        rf"\b{answer_pattern}\b[^.;]{{0,140}}\b(?:{alias_cues})\b[^.;]{{0,140}}\b{anchor_pattern}\b",
+        rf"\b{anchor_pattern}\b[^.;]{{0,140}}\b(?:{alias_cues})\b[^.;]{{0,140}}\b{answer_pattern}\b",
+    )
+    if any(re.search(pattern, evidence, flags=re.IGNORECASE) for pattern in cue_patterns):
+        return True
+    if _phrases_close(evidence, answer, anchor, max_chars=120) and re.search(
+        rf"\b(?:{alias_cues})\b",
+        evidence,
+        flags=re.IGNORECASE,
+    ):
+        return True
+    return False
+
+
+def _generic_relation_has_answer_support(alignment, evidence, answer, anchor):
+    if not answer or not _contains_phrase(evidence, answer):
+        return False
+    if anchor and not _phrases_close(evidence, answer, anchor, max_chars=260):
+        return False
+    return _relation_text_has_token_support(alignment, evidence)
+
+
+def _title_masked_relation_has_evidence_support(alignment):
+    """Extra guard for rows whose page title had to be masked to avoid leakage."""
+    relation = _canonical_text(alignment.get("target_relation", "")).replace(" ", "_")
+    evidence = _relation_evidence_text(alignment)
+    if not relation or not evidence:
+        return False
+
+    evidence_key = _canonical_text(evidence)
+    evidence_fold = _normalize_text(evidence).casefold()
+    answer = _normalize_text(alignment.get("answer", ""))
+    anchor = _normalize_text(alignment.get("anchor_text", ""))
+
+    if alignment.get("compositional_query"):
+        paths = [
+            path for path in _as_list(alignment.get("supporting_path"))
+            if isinstance(path, (list, tuple)) and len(path) >= 3
+        ]
+        return bool(
+            len(paths) >= 2
+            and alignment.get("supporting_subgraph_connected") is not False
+            and answer
+            and _contains_phrase(evidence, answer)
+        )
+
+    if relation in CREATION_RELATIONS:
+        return _creation_relation_has_answer_support(relation, evidence, answer)
+
+    if relation == "alias_of":
+        return _alias_relation_has_support(evidence, answer, anchor)
+
+    if relation == "instance_of" and answer and anchor:
+        if (
+            _contains_phrase(evidence, answer)
+            and _contains_phrase(evidence, anchor)
+            and _looks_like_instance_type(anchor)
+            and re.search(r"\b(?:is|are|was|were|became|become|being)\b|[,()]", evidence_fold)
+        ):
+            return True
+
+    if _generic_relation_has_answer_support(alignment, evidence, answer, anchor):
+        return True
+
+    if relation == "has_part" and re.search(
+        r"\b(?:include|includes|included|comprise|comprised|comprises|"
+        r"consist|consists|contains?|made up)\b",
+        evidence_key,
+    ):
+        return True
+
+    return False
+
+
 def relation_provenance_gate_reasons(alignment):
     """Reject SFT rows whose relation label leaks the gold question.
 
@@ -821,7 +1834,9 @@ def relation_provenance_gate_reasons(alignment):
       from the extractor.
     * ``unregistered_relation`` -- the relation is not in the closed vocabulary,
       so no downstream stage (WordNet/Wikidata distractors included) can key on
-      it reliably.
+      it reliably.  The sole exception is an explicitly marked dependency frame
+      derived from the answer-bearing evidence sentence; that path has its own
+      provenance and question-surface audit.
     """
     from .pipeline_config import canonical_relation, get_pipeline_config
 
@@ -832,10 +1847,20 @@ def relation_provenance_gate_reasons(alignment):
     if provenance == "question_derived" and not question_derived_relations_allowed():
         reasons.append("question_derived_relation")
 
+    if alignment.get("compositional_query"):
+        if _normalize_text(alignment.get("relation_source", "")) != "graph_path_composition":
+            reasons.append("untrusted_compositional_relation_source")
+        return reasons
+
     sft_config = get_pipeline_config().get("sft", {}) or {}
     if sft_config.get("require_registered_relation", False):
         relation = _normalize_text(alignment.get("target_relation", ""))
-        if relation and not canonical_relation(relation)["mcq_enabled"]:
+        dynamic_evidence_relation = bool(
+            alignment.get("dynamic_evidence_relation")
+            and provenance == "evidence_only"
+            and sft_config.get("allow_dynamic_evidence_relations", False)
+        )
+        if relation and not canonical_relation(relation)["mcq_enabled"] and not dynamic_evidence_relation:
             reasons.append("unregistered_relation")
     return reasons
 
@@ -852,6 +1877,8 @@ def evaluate_sft_eligibility(
     generator_input = dict(generator_input or {})
     masking = dict(masking or {})
     reasons = []
+    if _as_list(alignment.get("missing_context_supporting_titles")):
+        reasons.append("hotpot_supporting_context_incomplete")
     status = _canonical_text(alignment.get("status", "")).replace(" ", "_")
     if status != "aligned":
         reasons.append("alignment_not_clean")
@@ -883,11 +1910,11 @@ def evaluate_sft_eligibility(
     reasons.extend(relation_provenance_gate_reasons(alignment))
 
     relation_quality = infer_relation_quality(alignment)
-    if relation_quality == "generic_fallback" and export_policy == "strict":
-        reasons.append("generic_oracle_relation")
+    if relation_quality == "generic_fallback":
+        reasons.append("generic_relation")
     elif relation_quality == "manual_required":
         reasons.append("low_relation_quality")
-    elif relation_quality == "semantic" and export_policy == "strict":
+    elif relation_quality == "semantic":
         confidence = alignment.get("relation_confidence", alignment.get("repair_confidence"))
         if not semantic_relation_confidence_ok(alignment, confidence):
             reasons.append("low_relation_confidence")
@@ -895,10 +1922,7 @@ def evaluate_sft_eligibility(
 
     answer_type = _normalize_text(plan_dict.get("answer_type", alignment.get("answer_type", ""))).upper()
     if answer_type in UNRESOLVED_ANSWER_TYPES:
-        if export_policy == "strict":
-            if not _accepts_resolved_concept_answer(alignment, relation_quality):
-                reasons.append("invalid_answer_type")
-        elif not _normalize_text(alignment.get("answer", "")):
+        if not _accepts_resolved_concept_answer(alignment, relation_quality):
             reasons.append("invalid_answer_type")
     elif answer_type in UNSUPPORTED_SFT_ANSWER_TYPES:
         reasons.append("unsupported_answer_type")
@@ -910,22 +1934,22 @@ def evaluate_sft_eligibility(
     difficulty = _normalize_text(plan_dict.get("difficulty", alignment.get("difficulty", ""))).upper()
     if difficulty not in ALLOWED_DIFFICULTIES:
         reasons.append("invalid_difficulty_label")
+    if plan_dict and not bool(plan_dict.get("plan_valid", False)):
+        reasons.append("question_plan_invalid")
+        reasons.extend(_as_list(plan_dict.get("rejection_reasons")))
     if gold_question_contains_answer(alignment):
         reasons.append("gold_question_contains_answer")
     if not masking.get("masking_valid"):
-        reasons.append("answer_mask_failed")
+        masking_evaluated = masking.get("masking_evaluated", alignment.get("masking_evaluated"))
+        if masking_evaluated is False:
+            reasons.append("masking_not_evaluated")
+        else:
+            reasons.append("answer_mask_failed")
         reasons.extend(_as_list(masking.get("masking_reasons")))
 
     if alignment.get("eligible_for_sft") is False:
         upstream_reasons = _as_list(alignment.get("sft_exclusion_reasons"))
-        if export_policy == "oracle_assisted":
-            upstream_reasons = [
-                reason for reason in upstream_reasons
-                if reason not in {"generic_oracle_relation"}
-            ]
-            reasons.extend(upstream_reasons)
-        else:
-            reasons.extend(upstream_reasons or ["upstream_sft_rejected"])
+        reasons.extend(upstream_reasons or ["upstream_sft_rejected"])
     reasons = _unique_reasons(reasons)
     return not reasons, reasons
 
@@ -950,21 +1974,35 @@ GRAPH_SKIP_REASONS = {
     "supporting_path_missing",
     "ambiguous_supporting_path",
     "raw_alignment_not_clean",
-    "oracle_repaired_graph",
     "unsupported_graph_origin",
+    "answer_direction_path_mismatch",
+    "supporting_subgraph_disconnected",
+    "supporting_evidence_incomplete",
 }
 CONTEXT_SKIP_REASONS = {
+    "comparison_focus_missing_from_support",
+    "hotpot_supporting_context_incomplete",
     "low_question_evidence_overlap",
     "question_focus_missing_from_support",
+    "supporting_title_coverage_incomplete",
+    "malformed_support_text",
+    "title_answer_collision_relation_unsupported",
 }
 RELATION_SKIP_REASONS = {
-    "generic_oracle_relation",
+    "dynamic_evidence_question_focus_missing",
+    "dynamic_evidence_relation_untrusted_source",
+    "generic_relation",
     "low_relation_quality",
     "low_relation_confidence",
     "low_relation_specificity",
     "low_question_evidence_overlap",
+    "question_relation_intent_mismatch",
+    "relation_argument_evidence_mismatch",
 }
 TYPE_TASK_SKIP_REASONS = {
+    "answer_type_relation_slot_mismatch",
+    "answer_type_question_cue_mismatch",
+    "anchor_type_relation_slot_mismatch",
     "invalid_answer_type",
     "unsupported_answer_type",
     "unsupported_question_type",
@@ -1201,13 +2239,13 @@ def build_auxiliary_record_for_skip(alignment, reasons):
 
 
 def _sft_provenance(alignment):
-    """Make raw and final graph support explicit in every exported SFT row."""
+    """Record the raw extractor support used to create the SFT row."""
     raw_status = alignment.get("raw_status", alignment.get("status", ""))
     raw_score = alignment.get("raw_alignment_score", alignment.get("alignment_score", 0.0))
     return {
-        "oracle_repaired": bool(alignment.get("oracle_repaired")),
         "raw": {
             "status": raw_status,
+            "status_source": alignment.get("raw_status_source", ""),
             "alignment_score": raw_score,
             "answer_node_id": alignment.get("raw_answer_node_id", alignment.get("answer_node_id", "")),
             "anchor_node_id": alignment.get("raw_anchor_node_id", alignment.get("anchor_node_id", "")),
@@ -1226,14 +2264,60 @@ def _sft_provenance(alignment):
             "anchor_node_id": alignment.get("anchor_node_id", ""),
             "supporting_edge_ids": _as_list(alignment.get("supporting_edge_ids")),
             "supporting_edge_count": len(_as_list(alignment.get("supporting_edge_ids"))),
+            "supporting_evidence_ids": alignment.get("supporting_evidence_ids", []),
+            "supporting_document_ids": alignment.get("supporting_document_ids", []),
+            "supporting_document_titles": alignment.get("supporting_document_titles", []),
+            "supporting_document_count": alignment.get("supporting_document_count", 0),
+            "supporting_provenance_complete": bool(alignment.get("supporting_provenance_complete")),
             "supporting_subgraph_strategy": alignment.get("supporting_subgraph_strategy", ""),
+            "supporting_subgraph_connected": alignment.get("supporting_subgraph_connected"),
+            "supporting_evidence_complete": alignment.get("supporting_evidence_complete"),
+            "supporting_title_coverage_complete": alignment.get("supporting_title_coverage_complete"),
+            "covered_supporting_titles": alignment.get("covered_supporting_titles", []),
+            "missing_supporting_titles": alignment.get("missing_supporting_titles", []),
         },
     }
+
+
+def _supporting_edge_provenance(alignment):
+    edge_ids = _as_list(
+        alignment.get("raw_supporting_edge_ids")
+        or alignment.get("supporting_edge_ids")
+        or []
+    )
+    relation_provenance = (
+        alignment.get("relation_provenance", "")
+        or relation_provenance_for(alignment.get("relation_source", ""))
+    )
+    return [
+        {
+            "edge_id": edge_id,
+            "edge_origin": "raw_extractor",
+            "source_family": alignment.get("relation_source", "") or "extractor_edge",
+            "question_derived": relation_provenance == "question_derived",
+        }
+        for edge_id in edge_ids
+    ]
 
 
 def build_sft_record(plan, alignment, generator_input, sft_export_policy="strict"):
     sft_export_policy = normalize_sft_export_policy(sft_export_policy)
     plan_dict = plan.to_dict() if hasattr(plan, "to_dict") else dict(plan)
+    target_question = alignment.get("target_question", alignment.get("question", ""))
+    target_domain = _normalize_text(alignment.get("domain", ""))
+    hidden_surfaces = [alignment.get("answer", ""), *(_as_list(alignment.get("answer_aliases")))]
+    if any(surface and _contains_phrase(target_domain, surface) for surface in hidden_surfaces):
+        target_domain = ""
+    if not target_domain and plan_dict.get("compositional_query"):
+        relations = [
+            _normalize_text(value).replace("_", " ")
+            for value in _as_list(plan_dict.get("reasoning_relations"))
+            if _normalize_text(value)
+        ]
+        target_domain = " and ".join(relations)
+    target_domain = target_domain or _normalize_text(
+        plan_dict.get("target_relation", "").replace("_", " ")
+    ) or "general knowledge"
     return {
         "id": plan_dict.get("question_id", ""),
         "task": "GENERATE_ENGLISH_QUESTION",
@@ -1243,12 +2327,21 @@ def build_sft_record(plan, alignment, generator_input, sft_export_policy="strict
         "difficulty": plan_dict.get("difficulty", ""),
         "answer_type": plan_dict.get("answer_type", ""),
         "target_relation": plan_dict.get("target_relation", ""),
+        "compositional_query": bool(plan_dict.get("compositional_query")),
+        "reasoning_relations": list(plan_dict.get("reasoning_relations", []) or []),
         "anchor": generator_input.get("anchor", ""),
         "masked_subgraph": generator_input.get("masked_subgraph", []),
         "masked_evidence": generator_input.get("masked_evidence", []),
         "constraints": generator_input.get("constraints", {}),
+        "system_prompt": QUESTION_GENERATION_SYSTEM_PROMPT,
         "prompt": serialize_generator_prompt(generator_input),
-        "target_question": alignment.get("target_question", alignment.get("question", "")),
+        "target_question": target_question,
+        "target_text": json.dumps(
+            {"question": target_question, "domain": target_domain},
+            ensure_ascii=False,
+            separators=(",", ":"),
+        ),
+        "output_contract": "question_json_v2",
         "validator_metadata": {
             "target_answer": alignment.get("answer", ""),
             "answer_node_id": alignment.get("answer_node_id", ""),
@@ -1256,8 +2349,20 @@ def build_sft_record(plan, alignment, generator_input, sft_export_policy="strict
             "rejected_mask_aliases": alignment.get("rejected_mask_aliases", []),
             "supporting_edge_ids": alignment.get("supporting_edge_ids", []),
             "supporting_edge_count": len(_as_list(alignment.get("supporting_edge_ids"))),
+            "supporting_evidence_ids": alignment.get("supporting_evidence_ids", []),
+            "supporting_document_ids": alignment.get("supporting_document_ids", []),
+            "supporting_document_titles": alignment.get("supporting_document_titles", []),
+            "supporting_document_count": alignment.get("supporting_document_count", 0),
+            "supporting_provenance_complete": bool(alignment.get("supporting_provenance_complete")),
+            "question_plan_valid": bool(plan_dict.get("plan_valid")),
+            "question_plan_rejection_reasons": plan_dict.get("rejection_reasons", []),
+            "difficulty_proof": plan_dict.get("difficulty_proof", {}),
+            "distractor_policy": plan_dict.get("distractor_policy", ""),
             "supporting_subgraph_strategy": alignment.get("supporting_subgraph_strategy", ""),
             "context_id": alignment.get("context_id", ""),
+            "context_title": alignment.get("context_title", alignment.get("title", "")),
+            "prompt_context_title": generator_input.get("context_title", ""),
+            "context_title_masked_occurrences": generator_input.get("context_title_masked_occurrences", 0),
             "source": alignment.get("dataset_source", alignment.get("source", "")),
             "hotpotqa_level": alignment.get("hotpotqa_level", ""),
             "hotpotqa_type": alignment.get("hotpotqa_type", ""),
@@ -1266,11 +2371,16 @@ def build_sft_record(plan, alignment, generator_input, sft_export_policy="strict
             "difficulty_source": alignment.get("difficulty_source", ""),
             "graph_difficulty": alignment.get("graph_difficulty", ""),
             "relation_quality": alignment.get("relation_quality", ""),
+            "raw_status": alignment.get("raw_status", alignment.get("status", "")),
+            "raw_status_source": alignment.get("raw_status_source", ""),
+            "observed_target_relation": alignment.get("observed_target_relation", alignment.get("target_relation", "")),
             "relation_source": alignment.get("relation_source", ""),
             "relation_provenance": (
                 alignment.get("relation_provenance", "")
                 or relation_provenance_for(alignment.get("relation_source", ""))
             ),
+            "dynamic_evidence_relation": bool(alignment.get("dynamic_evidence_relation")),
+            "relation_surface_contiguous": alignment.get("relation_surface_contiguous"),
             "canonical_relation": alignment.get("canonical_relation", ""),
             "difficulty_score": alignment.get("difficulty_score", 0.0),
             "difficulty_features": alignment.get("difficulty_features", {}),
@@ -1282,6 +2392,7 @@ def build_sft_record(plan, alignment, generator_input, sft_export_policy="strict
             "source_target_question": alignment.get("source_target_question", ""),
             "target_question_normalizations": alignment.get("target_question_normalizations", []),
             "provenance": _sft_provenance(alignment),
+            "supporting_edge_provenance": _supporting_edge_provenance(alignment),
         },
     }
 
@@ -1322,57 +2433,55 @@ def _mark_not_evaluated(alignment, reason="masking_not_evaluated"):
     })
 
 
+def _raw_alignment_for_strict_export(raw_alignment):
+    raw_item = _normalize_export_value(raw_alignment)
+    item = _prepare_alignment_for_export(raw_alignment)
+    item["raw_status"] = raw_item.get("status", "")
+    item["raw_status_source"] = "raw_extractor_graph"
+    item["raw_alignment_score"] = raw_item.get("alignment_score", 0.0)
+    item["raw_failure_reasons"] = list(raw_item.get("failure_reasons", []) or [])
+    item["raw_answer_node_id"] = raw_item.get("answer_node_id", "")
+    item["raw_anchor_node_id"] = raw_item.get("anchor_node_id", "")
+    item["raw_anchor_text"] = raw_item.get("anchor_text", "")
+    item["raw_supporting_edge_ids"] = list(raw_item.get("supporting_edge_ids", []) or [])
+    item["raw_supporting_path"] = list(raw_item.get("supporting_path", []) or [])
+    item["raw_supporting_path_candidates"] = list(
+        raw_item.get("supporting_path_candidates", []) or []
+    )
+    item["observed_target_relation"] = raw_item.get(
+        "observed_target_relation",
+        raw_item.get("target_relation", ""),
+    )
+    item["graph_origin"] = item.get("graph_origin") or "raw_extractor_graph"
+    item["relation_quality"] = infer_relation_quality(item)
+    item["anchor_specific"] = is_specific_anchor(item)
+    item["gold_question_contains_answer"] = gold_question_contains_answer(item)
+    return item
+
+
 def build_training_records_for_result(result, include_failed=False, sft_export_policy="strict"):
     """Build one SFT record or one explicit skipped record for every QA."""
     del include_failed  # Retained in the public signature for older callers.
     sft_export_policy = normalize_sft_export_policy(sft_export_policy)
     raw_alignments = align_qas_to_graph_result(result)
-    oracle_graph = make_oracle_graph_payload(
-        result.get("graph", {}),
-        raw_alignments,
-        context_text=result.get("text", ""),
-    )
-    repaired_alignments = align_qas_to_graph_result({**result, "graph": oracle_graph})
-    converged_graph = make_converged_graph_payload(
-        oracle_graph,
-        repaired_alignments,
-        context_text=result.get("text", ""),
-    )
-    converged_alignments = align_qas_to_graph_result({**result, "graph": converged_graph})
-    alignments = []
-    for index, raw_alignment in enumerate(raw_alignments):
-        repaired = repaired_alignments[index] if index < len(repaired_alignments) else raw_alignment
-        converged = converged_alignments[index] if index < len(converged_alignments) else repaired
-        raw_item = _normalize_export_value(raw_alignment)
-        repaired_item = _normalize_export_value(repaired)
-        item = _prepare_alignment_for_export(converged)
-        item["raw_status"] = raw_item.get("status", "")
-        item["raw_alignment_score"] = raw_item.get("alignment_score", 0.0)
-        item["raw_failure_reasons"] = list(raw_item.get("failure_reasons", []) or [])
-        item["raw_answer_node_id"] = raw_item.get("answer_node_id", "")
-        item["raw_anchor_node_id"] = raw_item.get("anchor_node_id", "")
-        item["raw_anchor_text"] = raw_item.get("anchor_text", "")
-        item["raw_supporting_edge_ids"] = list(raw_item.get("supporting_edge_ids", []) or [])
-        item["raw_supporting_path"] = list(raw_item.get("supporting_path", []) or [])
-        item["raw_supporting_path_candidates"] = list(
-            raw_item.get("supporting_path_candidates", []) or []
-        )
-        item["pre_convergence_status"] = repaired_item.get("status", "")
-        item["pre_convergence_graph_origin"] = repaired_item.get("graph_origin", "")
-        item["pre_convergence_failure_reasons"] = list(repaired_item.get("failure_reasons", []) or [])
-        item["pre_convergence_supporting_edge_ids"] = list(
-            repaired_item.get("supporting_edge_ids", []) or []
-        )
-        item["converged_from_output_subgraph"] = item.get("graph_origin") == "qa_converged_subgraph"
-        item["oracle_repaired"] = (
-            bool(item.get("oracle_repaired"))
-            or item.get("graph_origin") == "qa_supervised_oracle"
-            or repaired_item.get("graph_origin") == "qa_supervised_oracle"
-        )
-        item["relation_quality"] = infer_relation_quality(item)
-        item["anchor_specific"] = is_specific_anchor(item)
-        item["gold_question_contains_answer"] = gold_question_contains_answer(item)
-        alignments.append(item)
+    alignments = [
+        _raw_alignment_for_strict_export(alignment)
+        for alignment in raw_alignments
+    ]
+
+    context_key = _canonical_text(result.get("text", ""))
+    for alignment in [*raw_alignments, *alignments]:
+        titles = [
+            _normalize_text(title)
+            for title in _as_list(alignment.get("supporting_titles"))
+            if _normalize_text(title)
+        ]
+        if titles:
+            alignment["missing_context_supporting_titles"] = [
+                title
+                for title in titles
+                if _canonical_text(title) not in context_key
+            ]
 
     records = []
     plans = []
@@ -1465,7 +2574,7 @@ def build_training_records_for_result(result, include_failed=False, sft_export_p
         "plans": plans,
         "skipped": skipped,
         "auxiliary_records": auxiliary_records,
-        "oracle_graph": converged_graph,
+        "graph_contract": "graph_first_question_plan_v2",
     }
 
 
@@ -1492,9 +2601,6 @@ def _training_metrics(
     final_warnings = final_statuses.get("aligned_with_warnings", 0)
     final_aligned = final_clean + final_warnings
     final_failures = total - final_aligned
-    repairs = [item for item in alignments if item.get("oracle_repaired")]
-    repair_quality_counts = Counter(item.get("relation_quality", "manual_required") for item in repairs)
-    repair_relation_counts = Counter(item.get("target_relation", "") for item in repairs)
     masking_evaluated = [item for item in alignments if item.get("masking_evaluated")]
     masking_success = sum(bool(item.get("masking_valid")) for item in masking_evaluated)
     masking_invalid = len(masking_evaluated) - masking_success
@@ -1541,15 +2647,18 @@ def _training_metrics(
         for item in alignments
     )
     sft_alignments = [item for item in alignments if item.get("eligible_for_sft")]
+    compositional_alignment_count = sum(bool(item.get("compositional_query")) for item in alignments)
+    sft_compositional_count = sum(bool(item.get("compositional_query")) for item in sft_alignments)
+    unverified_hard_count = sum(
+        item.get("difficulty") == "HARD"
+        and not bool((item.get("difficulty_features", {}) or {}).get("verified_multihop"))
+        for item in alignments
+    )
     sft_raw_statuses = Counter(item.get("raw_status", "unknown") for item in sft_alignments)
+    sft_raw_status_sources = Counter(
+        item.get("raw_status_source", "unknown") for item in sft_alignments
+    )
     sft_graph_origins = Counter(item.get("graph_origin", "unknown") for item in sft_alignments)
-    sft_oracle_repairs = sum(bool(item.get("oracle_repaired")) for item in sft_alignments)
-    converged_alignments = [
-        item for item in alignments if item.get("converged_from_output_subgraph")
-    ]
-    sft_converged_alignments = [
-        item for item in sft_alignments if item.get("converged_from_output_subgraph")
-    ]
     rejected_mask_aliases = [
         entry
         for item in alignments
@@ -1661,8 +2770,6 @@ def _training_metrics(
         for row in auxiliary_records
         if row.get("source_question_id")
     }
-    repair_total = len(repairs)
-
     metrics.update({
         "sft_export_policy": sft_export_policy,
         **{f"raw_{key}": value for key, value in raw_metrics.items()},
@@ -1679,22 +2786,8 @@ def _training_metrics(
         "final_failure_count": final_failures,
         "final_failure_rate": _rate(final_failures, total),
         "raw_to_final_status_counts": dict(sorted(status_transition_counts.items())),
-        "oracle_assisted_alignment_count": final_aligned,
-        "oracle_assisted_alignment_rate": _rate(final_aligned, total),
-        "oracle_alignment_rate": _rate(final_aligned, total),
-        "oracle_repair_count": repair_total,
-        "oracle_repair_rate": _rate(repair_total, total),
-        "repair_quality_counts": dict(sorted(repair_quality_counts.items())),
-        "oracle_repair_relation_counts": dict(sorted(repair_relation_counts.items())),
-        "exact_repair_count": repair_quality_counts.get("exact", 0),
-        "semantic_repair_count": repair_quality_counts.get("semantic", 0),
-        "generic_repair_count": repair_quality_counts.get("generic_fallback", 0),
-        "repair_rate_denominator": repair_total,
-        "exact_repair_rate": _rate(repair_quality_counts.get("exact", 0), repair_total),
-        "semantic_repair_rate": _rate(repair_quality_counts.get("semantic", 0), repair_total),
-        "generic_repair_rate": _rate(repair_quality_counts.get("generic_fallback", 0), repair_total),
-        "generic_oracle_repair_rate": _rate(repair_quality_counts.get("generic_fallback", 0), repair_total),
-        "generic_oracle_qa_rate": _rate(repair_quality_counts.get("generic_fallback", 0), total),
+        "strict_alignment_count": final_aligned,
+        "strict_alignment_rate": _rate(final_aligned, total),
         "specific_anchor_count": specific_anchors,
         "specific_anchor_evaluated_count": len(anchor_evaluated),
         "specific_anchor_rate": _rate(specific_anchors, total),
@@ -1737,16 +2830,16 @@ def _training_metrics(
         "sft_eligible_count": len(records),
         "sft_eligibility_rate": _rate(len(records), total),
         "sft_record_count": len(records),
+        "sft_output_contract": "question_json_v2",
+        "question_generator_contract": "masked_question_plan_v3",
+        "compositional_alignment_count": compositional_alignment_count,
+        "sft_compositional_record_count": sft_compositional_count,
+        "unverified_hard_count": unverified_hard_count,
         "sft_raw_status_counts": dict(sorted(sft_raw_statuses.items())),
+        "sft_raw_status_source_counts": dict(sorted(sft_raw_status_sources.items())),
         "sft_raw_clean_record_count": sft_raw_statuses.get("aligned", 0),
         "sft_raw_clean_record_rate": _rate(sft_raw_statuses.get("aligned", 0), len(records)),
-        "sft_oracle_repaired_record_count": sft_oracle_repairs,
-        "sft_oracle_repaired_record_rate": _rate(sft_oracle_repairs, len(records)),
         "sft_final_graph_origin_counts": dict(sorted(sft_graph_origins.items())),
-        "converged_subgraph_count": len(converged_alignments),
-        "converged_subgraph_rate": _rate(len(converged_alignments), total),
-        "sft_converged_subgraph_record_count": len(sft_converged_alignments),
-        "sft_converged_subgraph_record_rate": _rate(len(sft_converged_alignments), len(records)),
         "plan_count": len(plans),
         "skipped_training_examples": len(skipped),
         "auxiliary_record_count": len(auxiliary_records),
@@ -1826,7 +2919,6 @@ def alignment_review_row(alignment):
         "answer_start": alignment.get("answer_start", ""),
         "raw_status": alignment.get("raw_status", ""),
         "final_status": alignment.get("status", ""),
-        "oracle_repaired": bool(alignment.get("oracle_repaired")),
         "answer_node": alignment.get("answer_node_name", alignment.get("answer_node_id", "")),
         "anchor_node": alignment.get("anchor_text", alignment.get("anchor_node_id", "")),
         "target_relation": alignment.get("target_relation", ""),
@@ -1842,6 +2934,7 @@ def alignment_review_row(alignment):
         "masking_valid": bool(alignment.get("masking_valid")),
         "eligible_for_sft": bool(alignment.get("eligible_for_sft")),
         "skip_category": skip_categories[0] if skip_categories else "",
+        "missing_question_focus_spans": _json_cell(alignment.get("missing_question_focus_spans", [])),
         "warning_reasons": _json_cell(warning_reasons),
         "sft_exclusion_reasons": _json_cell(alignment.get("sft_exclusion_reasons", [])),
         "manual_review": "",
@@ -1852,7 +2945,6 @@ def alignment_review_row(alignment):
 def _always_review(row):
     return (
         row.get("raw_status") in {"failed", "partial", "aligned_with_warnings"}
-        or bool(row.get("oracle_repaired"))
         or row.get("relation_quality") in {"generic_fallback", "manual_required"}
         or row.get("answer_type") in UNRESOLVED_ANSWER_TYPES
         or row.get("difficulty") in {"MEDIUM", "HARD"}
@@ -1898,7 +2990,6 @@ def build_question_training_bundle(
     all_raw_alignments = []
     all_plans = []
     all_skipped = []
-    oracle_graphs = []
     for result in results:
         if not result.get("context_id"):
             result = dict(result)
@@ -1914,11 +3005,6 @@ def build_question_training_bundle(
         all_raw_alignments.extend(bundle["raw_alignments"])
         all_plans.extend(bundle["plans"])
         all_skipped.extend(bundle["skipped"])
-        oracle_graphs.append({
-            "context_id": result.get("context_id", ""),
-            "title": result.get("title", ""),
-            "graph": bundle["oracle_graph"],
-        })
 
     if len(all_records) + len(all_skipped) != len(all_alignments):
         raise RuntimeError("Every QA must be exported as either an SFT record or a skipped record.")
@@ -1927,6 +3013,17 @@ def build_question_training_bundle(
         clean_sample_size=review_sample_size,
         seed=review_seed,
     )
+    metrics = _training_metrics(
+        all_alignments,
+        all_raw_alignments,
+        all_records,
+        all_plans,
+        all_skipped,
+        all_auxiliary_records,
+        sft_export_policy=sft_export_policy,
+    )
+    metrics["training_graph_contracts"] = ["raw_inference_graph_v1"]
+    metrics["gold_answer_graph_in_strict_input"] = False
     return {
         "records": all_records,
         "auxiliary_records": all_auxiliary_records,
@@ -1935,16 +3032,7 @@ def build_question_training_bundle(
         "plans": all_plans,
         "skipped": all_skipped,
         "review_rows": review_rows,
-        "oracle_graphs": oracle_graphs,
-        "metrics": _training_metrics(
-            all_alignments,
-            all_raw_alignments,
-            all_records,
-            all_plans,
-            all_skipped,
-            all_auxiliary_records,
-            sft_export_policy=sft_export_policy,
-        ),
+        "metrics": metrics,
     }
 
 
@@ -1973,7 +3061,6 @@ def save_question_training_bundle(
     auxiliary_jsonl_path=None,
     alignment_jsonl_path="qa_alignment.jsonl",
     plan_jsonl_path="question_plans.jsonl",
-    oracle_graph_jsonl_path="qa_oracle_graphs.jsonl",
     metrics_json_path="question_training_metrics.json",
     skipped_jsonl_path="question_training_skipped.jsonl",
     review_csv_path="question_alignment_review.csv",
@@ -1983,13 +3070,59 @@ def save_question_training_bundle(
 ):
     from .pipeline_config import config_manifest
 
+    results = list(results)
     bundle = build_question_training_bundle(
         results,
         review_sample_size=review_sample_size,
         review_seed=review_seed,
         sft_export_policy=sft_export_policy,
     )
-    bundle["metrics"].update(config_manifest())
+    export_manifest = config_manifest()
+    bundle["metrics"].update(export_manifest)
+    bundle["metrics"]["export_config_manifest"] = export_manifest
+    source_manifests = []
+    source_config_missing_count = 0
+    for result in results:
+        manifest = dict(result.get("config_manifest", {}) or {})
+        schema = dict((result.get("graph", {}) or {}).get("schema", {}) or {})
+        if not manifest:
+            manifest = {
+                "config_version": schema.get("config_version", ""),
+                "relation_registry_version": schema.get("relation_registry_version", ""),
+            }
+        manifest = {
+            "config_version": _normalize_text(manifest.get("config_version", "")),
+            "relation_registry_version": _normalize_text(
+                manifest.get("relation_registry_version", "")
+            ),
+        }
+        if not all(manifest.values()):
+            source_config_missing_count += 1
+        source_manifests.append(manifest)
+    unique_source_manifests = [
+        dict(values)
+        for values in sorted({
+            tuple(sorted(manifest.items()))
+            for manifest in source_manifests
+        })
+    ]
+    source_config_mismatch_count = sum(
+        manifest.get("config_version") != export_manifest.get("config_version")
+        or manifest.get("relation_registry_version")
+        != export_manifest.get("relation_registry_version")
+        for manifest in source_manifests
+    )
+    bundle["metrics"].update({
+        "source_config_manifests": unique_source_manifests,
+        "source_config_manifest_count": len(source_manifests),
+        "source_config_missing_count": source_config_missing_count,
+        "source_config_mismatch_count": source_config_mismatch_count,
+        "source_config_matches_export": bool(
+            source_manifests
+            and source_config_missing_count == 0
+            and source_config_mismatch_count == 0
+        ),
+    })
     runtime_manifests = [
         result.get("runtime_manifest")
         for result in results
@@ -1997,11 +3130,17 @@ def save_question_training_bundle(
     ]
     if runtime_manifests:
         bundle["metrics"]["runtime_manifests"] = runtime_manifests[:3]
+    preprocess_manifests = [
+        result.get("preprocess_manifest")
+        for result in results
+        if isinstance(result, dict) and result.get("preprocess_manifest")
+    ]
+    if preprocess_manifests:
+        bundle["metrics"]["preprocess_manifests"] = preprocess_manifests[:20]
     sft_path = write_jsonl(sft_jsonl_path, bundle["records"])
     auxiliary_path = write_jsonl(auxiliary_jsonl_path, bundle["auxiliary_records"]) if auxiliary_jsonl_path else None
     alignment_path = write_jsonl(alignment_jsonl_path, bundle["alignments"])
     plan_path = write_jsonl(plan_jsonl_path, bundle["plans"])
-    oracle_graph_path = write_jsonl(oracle_graph_jsonl_path, bundle["oracle_graphs"])
     skipped_path = write_jsonl(skipped_jsonl_path, bundle["skipped"])
     review_path = write_review_csv(review_csv_path, bundle["review_rows"])
     metrics_path = Path(metrics_json_path)
@@ -2013,7 +3152,6 @@ def save_question_training_bundle(
         **({"auxiliary_jsonl_path": str(auxiliary_path)} if auxiliary_path else {}),
         "alignment_jsonl_path": str(alignment_path),
         "plan_jsonl_path": str(plan_path),
-        "oracle_graph_jsonl_path": str(oracle_graph_path),
         "skipped_jsonl_path": str(skipped_path),
         "review_csv_path": str(review_path),
         "metrics_json_path": str(metrics_path),

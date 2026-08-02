@@ -2,11 +2,12 @@ from __future__ import annotations
 
 import argparse
 import json
+import shutil
 from pathlib import Path
 
 
 RESULTS_FILENAME = "question_alignment_results.json"
-CHECKPOINT_FILENAME = "question_alignment_checkpoint.json"
+CHECKPOINT_FILENAMES = ("raw_graphs.jsonl", "question_alignment_checkpoint.jsonl", "question_alignment_checkpoint.json")
 
 
 def parse_args() -> argparse.Namespace:
@@ -40,12 +41,9 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument(
         "--sft-export-policy",
-        choices=("strict", "oracle_assisted"),
+        choices=("strict",),
         default="strict",
-        help=(
-            "SFT filtering policy used when re-exporting the merged bundle. "
-            "Use oracle_assisted only for diagnostics; strict is the production SFT default."
-        ),
+        help="SFT filtering policy used when re-exporting the merged bundle.",
     )
     parser.add_argument("--seed", type=int, default=40)
     return parser.parse_args()
@@ -76,17 +74,49 @@ def load_shard_results(shard_dir):
     shard_dir = Path(shard_dir)
     path = shard_dir / RESULTS_FILENAME
     if not path.is_file():
-        checkpoint_path = shard_dir / CHECKPOINT_FILENAME
-        if not checkpoint_path.is_file():
+        checkpoint_path = next(
+            (candidate for candidate in (shard_dir / name for name in CHECKPOINT_FILENAMES) if candidate.is_file()),
+            None,
+        )
+        if checkpoint_path is None:
             raise FileNotFoundError(
-                f"Shard results not found: {path} or {checkpoint_path}"
+                f"Shard results not found: {path} or {', '.join(CHECKPOINT_FILENAMES)}"
             )
         path = checkpoint_path
+    if path.suffix.casefold() == ".jsonl":
+        results = []
+        with path.open(encoding="utf-8-sig") as file:
+            lines = [line.strip() for line in file if line.strip()]
+            for line_number, line in enumerate(lines, start=1):
+                try:
+                    row = json.loads(line)
+                except json.JSONDecodeError:
+                    if line_number == len(lines):
+                        print(
+                            f"Warning: ignoring corrupt final checkpoint JSONL line {line_number}: {path}",
+                            flush=True,
+                        )
+                        break
+                    raise
+                if not isinstance(row, dict):
+                    raise ValueError(f"Checkpoint JSONL line {line_number} is not an object: {path}")
+                results.append(row)
+        return results
     with path.open(encoding="utf-8") as file:
         results = json.load(file)
     if not isinstance(results, list):
         raise ValueError(f"Shard results must be a JSON list: {path}")
     return results
+
+
+def write_jsonl(path, rows) -> Path:
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("w", encoding="utf-8", newline="\n") as file:
+        for row in rows:
+            file.write(json.dumps(row, ensure_ascii=False, separators=(",", ":")))
+            file.write("\n")
+    return path
 
 
 def merge_shard_results(shard_dirs):
@@ -133,6 +163,7 @@ def main() -> None:
         raise ValueError(
             f"Merged result count {len(merged)} does not match --expected-total {args.expected_total}."
         )
+    raw_graphs_path = write_jsonl(args.output_dir / "raw_graphs.jsonl", merged)
 
     from trainmcq_pipeline.pipeline import save_squad_baseline_outputs
 
@@ -144,7 +175,6 @@ def main() -> None:
         question_auxiliary_jsonl_path=args.output_dir / "question_auxiliary_training.jsonl",
         qa_alignment_jsonl_path=args.output_dir / "qa_alignment.jsonl",
         question_plan_jsonl_path=args.output_dir / "question_plans.jsonl",
-        qa_oracle_graph_jsonl_path=args.output_dir / "qa_oracle_graphs.jsonl",
         question_training_metrics_path=args.output_dir / "question_training_metrics.json",
         question_training_skipped_jsonl_path=args.output_dir / "question_training_skipped.jsonl",
         question_alignment_review_csv_path=args.output_dir / "question_alignment_review.csv",
@@ -152,13 +182,15 @@ def main() -> None:
         question_alignment_review_seed=args.seed,
         sft_export_policy=args.sft_export_policy,
     )
+    sft_alias_path = args.output_dir / "question_generation_strict.jsonl"
+    shutil.copyfile(args.output_dir / "question_sft_training.jsonl", sft_alias_path)
     manifest_path = write_merge_manifest(
         args.output_dir,
         shard_dirs=args.shard_dirs,
         shard_counts=shard_counts,
         duplicate_keys=duplicate_keys,
         merged_count=len(merged),
-        info=info,
+        info={**info, "raw_graphs_jsonl_path": str(raw_graphs_path), "sft_alias_jsonl_path": str(sft_alias_path)},
     )
 
     print("Merged shard counts:")

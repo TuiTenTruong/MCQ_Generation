@@ -8,7 +8,9 @@ graph extractor.
 from __future__ import annotations
 
 from collections import Counter
+from functools import lru_cache
 import hashlib
+import html
 import os
 import random
 import re
@@ -30,9 +32,14 @@ QA_DATASET_METADATA_KEYS = (
     "hotpotqa_index",
     "hotpotqa_level",
     "hotpotqa_type",
+    "hotpotqa_context_mode",
     "supporting_titles",
+    "supporting_facts",
     "sampling_difficulty",
     "sampling_difficulty_source",
+    "preflight_grounded_relation",
+    "preflight_relation_direction",
+    "preflight_grounding_method",
 )
 ANSWER_TYPE_ALIASES = {
     "GPE": "LOCATION",
@@ -75,6 +82,8 @@ def canonical_text(text):
     # Some SQuAD mirrors decode the pound sign as L-with-stroke (e.g. Å331m).
     # Limit the repair to the currency-like position so Polish words stay intact.
     normalized = re.sub(r"Å‚(?=\d)", "Â£", normalized)
+    normalized = re.sub(r"\bsecond\s+world\s+war\b", "world war ii", normalized)
+    normalized = re.sub(r"\bfirst\s+world\s+war\b", "world war i", normalized)
     tokens = re.findall(r"[^\W_]+", normalized, flags=re.UNICODE)
     return " ".join(token for token in tokens if token)
 
@@ -183,6 +192,34 @@ def _normalized_answer_for_question(answer, question, context_text="", answer_st
                 evidence_ok = canonical_text(context_text[start:start + len(candidate)]) == canonical_text(candidate)
             if evidence_ok and len(content_tokens(candidate)) >= 2:
                 return candidate, ["trim_question_predicate_from_answer"]
+
+    if answer and re.match(r"^how\s+(?:many|much)\b", question_key):
+        quantity_match = re.match(
+            r"^(?P<quantity>(?:(?:more|less)\s+than|over|under|at\s+least|at\s+most|"
+            r"about|approximately|nearly)?\s*\d[\d,.]*"
+            r"(?:\s+(?:hundred|thousand|million|billion))?)\s+"
+            r"(?P<predicate>.+)$",
+            answer,
+            flags=re.IGNORECASE,
+        )
+        if quantity_match:
+            candidate = normalize_space(quantity_match.group("quantity")).strip(" ,;:-")
+            predicate = canonical_text(quantity_match.group("predicate"))
+            try:
+                start = int(answer_start) if answer_start is not None else None
+            except (TypeError, ValueError):
+                start = None
+            evidence_ok = True
+            if start is not None and context_text:
+                evidence_ok = (
+                    canonical_text(context_text[start:start + len(candidate)])
+                    == canonical_text(candidate)
+                )
+            # Only remove a trailing clause when that clause is repeated by the
+            # question. This keeps legitimate units while repairing Hotpot-style
+            # answers such as ``More than 44,000 lost their lives``.
+            if evidence_ok and predicate and predicate in question_key:
+                return candidate, ["trim_repeated_how_many_predicate_from_answer"]
     return answer, []
 
 
@@ -240,6 +277,8 @@ def group_squad_rows(rows, source="squad"):
             continue
         context_id = stable_id(context, prefix="context")
         if context_id not in grouped:
+            documents = _item_get(item, "documents", []) or []
+            evidence_records = _item_get(item, "evidence_records", []) or []
             grouped[context_id] = {
                 "context_id": context_id,
                 "text_id": len(order),
@@ -249,8 +288,39 @@ def group_squad_rows(rows, source="squad"):
                 "title": normalize_space(_item_get(item, "title", "")),
                 "text": context,
                 "qas": [],
+                "documents": [dict(document) for document in documents if isinstance(document, dict)],
+                "evidence_records": [dict(record) for record in evidence_records if isinstance(record, dict)],
             }
             order.append(context_id)
+        elif _item_get(item, "documents", []) or _item_get(item, "evidence_records", []):
+            from .provenance import merge_evidence_records, normalize_documents
+
+            incoming_documents = normalize_documents(
+                _item_get(item, "documents", []) or [],
+                context_id=context_id,
+            )
+            known_document_ids = {
+                document.get("document_id", "")
+                for document in grouped[context_id].get("documents", [])
+            }
+            grouped[context_id]["documents"].extend(
+                document
+                for document in incoming_documents
+                if document.get("document_id", "") not in known_document_ids
+            )
+            grouped[context_id]["evidence_records"] = merge_evidence_records(
+                grouped[context_id].get("evidence_records", []),
+                _item_get(item, "evidence_records", []) or [],
+            )
+        for metadata_key in (
+            "hotpotqa_id",
+            "hotpotqa_context_mode",
+            "supporting_titles",
+            "supporting_facts",
+        ):
+            metadata_value = _item_get(item, metadata_key, None)
+            if metadata_value not in (None, "", []):
+                grouped[context_id].setdefault(metadata_key, metadata_value)
         answer = answer_text_from_qa(item)
         question = question_text_from_qa(item)
         qa = {
@@ -319,6 +389,17 @@ def _relation_key(predicate):
 def relation_specificity(predicate):
     key = _relation_key(predicate)
     tokens = content_tokens(key.replace("_", " "))
+    try:
+        from .pipeline_config import canonical_relation
+
+        registry_info = canonical_relation(key)
+        if registry_info.get("mcq_enabled"):
+            canonical_id = str(registry_info.get("canonical_relation") or key)
+            if canonical_id in {"instance_of", "alias_of", "has_part", "participant"}:
+                return 0.72, "medium"
+            return 0.78, "high" if "_" in canonical_id else "medium"
+    except Exception:
+        pass
     generic_singletons = {
         "attribute", "relation", "value", "count", "date", "location",
         "participant", "entity", "thing",
@@ -346,12 +427,58 @@ def relation_specificity(predicate):
     return 0.45, "unknown"
 
 
+INSTANCE_CLASS_HEADS = {
+    "album", "animal", "artist", "band", "book", "building", "centre",
+    "center", "city", "club", "company", "concept", "country", "element",
+    "event", "facility", "film", "firm", "form", "group", "institution",
+    "language", "magazine", "method", "movement", "newspaper", "novel",
+    "organization", "organisation", "park", "person", "publication", "race",
+    "school", "service", "song", "species", "sport", "station", "structure",
+    "system", "technology", "tradition", "type", "university", "work",
+}
+INSTANCE_NON_CLASS_PREFIXES = (
+    "essential to",
+    "home",
+    "important to",
+    "necessary for",
+    "result of",
+    "version of",
+    "vital to",
+)
+
+
+def _validated_instance_class_edge(edge, predicate):
+    if _relation_key(predicate) != "instance_of":
+        return False
+    obj = normalize_space(edge.get("object", ""))
+    object_key = canonical_text(obj)
+    object_key = re.sub(r"^(?:a|an|the|only|former|current|first|second)\s+", "", object_key)
+    if not object_key or object_key.startswith(INSTANCE_NON_CLASS_PREFIXES):
+        return False
+    if not (set(object_key.split()) & INSTANCE_CLASS_HEADS):
+        return False
+    evidence = _edge_evidence(edge)
+    if not evidence:
+        return False
+    from .semantic_validation import relation_evidence_support
+
+    supported, _, support_score = relation_evidence_support({
+        "subject": _edge_subject_text(edge, {}),
+        "predicate": predicate,
+        "object": obj,
+        "evidence": evidence,
+    })
+    return bool(supported and support_score >= 0.85)
+
+
 def _relation_quality(edge, predicate):
     declared = normalize_space(
         edge.get("relation_quality", "") or edge.get("repair_quality", "")
     ).casefold()
     if declared in {"exact", "semantic", "generic_fallback", "manual_required"}:
         return declared
+    if _validated_instance_class_edge(edge, predicate):
+        return "exact"
     _, level = relation_specificity(predicate)
     if level == "high":
         return "exact"
@@ -361,7 +488,11 @@ def _relation_quality(edge, predicate):
 
 
 def _extractor_confidence(edge):
-    for key in ("questionability_score", "score", "confidence"):
+    grounding = edge.get("relation_grounding", {}) or {}
+    grounding_confidence = grounding.get("confidence", None)
+    if grounding_confidence not in {None, ""}:
+        return _safe_unit_float(grounding_confidence, default=0.5)
+    for key in ("confidence", "score", "questionability_score"):
         value = edge.get(key, None)
         if value not in {None, ""}:
             return _safe_unit_float(value, default=0.5)
@@ -378,6 +509,21 @@ def _is_generic_anchor(text):
         return True
     if key in GENERIC_ANCHORS or key in PRONOUN_ANCHORS:
         return True
+    words = [
+        word.strip(".,;:!?()[]{}\"'")
+        for word in normalize_space(text).split()
+    ]
+    title_like_which = (
+        len(words) >= 2
+        and words[0] == "Which"
+        and sum(
+            bool(word[:1].isupper())
+            for word in words
+            if word.casefold() not in STOPWORDS
+        ) >= 2
+    )
+    if title_like_which:
+        return False
     return bool(re.match(r"^(?:the latter|the former|both of which|which|this|that|its|their|his|her)\b", key))
 
 
@@ -588,6 +734,91 @@ def _edge_object_type(edge, nodes_by_id):
     return _node_type(edge.get("target", ""), nodes_by_id)
 
 
+def _edge_relation_fields(edge):
+    """Return canonical relation metadata while preserving the raw surface."""
+    from .pipeline_config import canonical_relation
+
+    observed = normalize_space(
+        edge.get("observed_predicate", "")
+        or edge.get("predicate_surface", "")
+        or edge.get("predicate", edge.get("key", ""))
+    )
+    declared = normalize_space(edge.get("canonical_relation", ""))
+    registered = edge.get("relation_registered")
+    if edge.get("dynamic_evidence_relation"):
+        relation = declared or normalize_space(edge.get("predicate", edge.get("key", "")))
+        info = {
+            **canonical_relation(relation),
+            "canonical_relation": relation,
+            "relation_registered": False,
+            "mcq_enabled": True,
+            "relation_question_types": [],
+            "relation_domain": [],
+            "relation_range": [],
+        }
+    elif declared and declared != "open_relation" and registered is not False:
+        # A stored raw graph may have been produced with an older registry.
+        # Re-resolve a registered observed surface when the current ontology
+        # separates its semantics (for example a winner versus an awardee).
+        observed_info = canonical_relation(observed)
+        declared_info = canonical_relation(declared)
+        if (
+            observed_info.get("relation_registered")
+            and observed_info.get("mcq_enabled")
+            and observed_info.get("canonical_relation") != declared_info.get("canonical_relation")
+        ):
+            relation = observed_info["canonical_relation"]
+            info = observed_info
+        else:
+            relation = declared
+            info = declared_info
+    else:
+        raw_relation = normalize_space(edge.get("predicate", edge.get("key", "")))
+        info = canonical_relation(raw_relation)
+        relation = (
+            info.get("canonical_relation", "open_relation")
+            if info.get("relation_registered")
+            else "open_relation"
+        )
+    return relation, observed or relation, info
+
+
+def _type_matches_relation_expectation(answer_type, expected_types):
+    answer_type = normalize_answer_type(answer_type)
+    expected = {normalize_answer_type(value) for value in expected_types or []}
+    if not expected or answer_type in GENERIC_ANSWER_TYPES:
+        return True
+    if answer_type in expected:
+        return True
+    if "ENTITY" in expected:
+        return answer_type not in {"DATE_TIME", "NUMBER", "DURATION"}
+    if "CONCEPT" in expected:
+        return answer_type not in {
+            "PERSON", "ORGANIZATION", "LOCATION", "FACILITY", "WORK_OF_ART",
+        }
+    if answer_type in {"FACILITY", "BODY_OF_WATER"} and "LOCATION" in expected:
+        return True
+    if answer_type == "PERCENT" and "NUMBER" in expected:
+        return True
+    return False
+
+
+def _relation_slot_matches_question(
+    relation_info,
+    relation_direction,
+    question,
+):
+    cue_type, cue_confidence = _question_answer_type_cue(question)
+    if not cue_type or cue_confidence < 0.84:
+        return True
+    expected = (
+        relation_info.get("relation_domain", [])
+        if relation_direction == "answer_is_subject"
+        else relation_info.get("relation_range", [])
+    )
+    return _type_matches_relation_expectation(cue_type, expected)
+
+
 def _edge_is_question_fact(edge):
     role = normalize_space(edge.get("edge_role", "fact_relation"))
     level = normalize_space(edge.get("graph_level", "entity_to_entity"))
@@ -611,10 +842,332 @@ def _edge_question_relevance(edge, question, nodes_by_id):
     return token_f1(question, text)
 
 
-def _edge_relation_compatible_with_question(predicate, question):
-    # Keep relation compatibility as a soft scoring problem. Hard question-text
-    # gates made raw graph coverage brittle for valid open relations.
-    return True
+QUESTION_RELATION_INTENT_RULES = (
+    (
+        re.compile(r"\bhow\s+(?:is|are|was|were)\b[^?]{0,180}\brelated\b", re.IGNORECASE),
+        {"related_to"},
+        set(),
+    ),
+    (
+        re.compile(r"\b(?:middle|full|birth|first|last)\s+name\b|\b(?:nicknamed|nickname|known\s+as|called|short\s+for|stands?\s+for)\b", re.IGNORECASE),
+        {"alias_of", "has_name"},
+        set(),
+    ),
+    (
+        re.compile(r"\b(?:capital|capital city)\s+of\b|\bwhat\s+(?:was|is)\s+the\s+capital\b", re.IGNORECASE),
+        {"has_capital"},
+        {"answer_is_object"},
+    ),
+    (
+        re.compile(r"\b(?:what|which)\s+date\b[^?]{0,140}\bheld\b|\bwhen\b[^?]{0,140}\bheld\b", re.IGNORECASE),
+        {"event_date"},
+        {"answer_is_object"},
+    ),
+    (
+        re.compile(r"\b(?:who|which\s+[^?]{0,50}(?:author|director|person|screenwriter|writer))\b[^?]{0,160}\b(?:co-?wrote|wrote|written)\b", re.IGNORECASE),
+        {"written_by"},
+        {"answer_is_object"},
+    ),
+    (
+        re.compile(r"\bwho\b[^?]{0,120}\b(?:wrote|written|writer|author(?:ed)?)\b|\b(?:who|which\s+person)\s+is\s+the\s+(?:writer|author)\b", re.IGNORECASE),
+        {"written_by"},
+        {"answer_is_object"},
+    ),
+    (
+        re.compile(r"\bwho\b[^?]{0,120}\b(?:directed|director)\b", re.IGNORECASE),
+        {"directed_by"},
+        {"answer_is_object"},
+    ),
+    (
+        re.compile(r"\bwho\b[^?]{0,120}\b(?:recorded|sang|singer)\b", re.IGNORECASE),
+        {"recorded_by"},
+        {"answer_is_object"},
+    ),
+    (
+        re.compile(r"\bwho\b[^?]{0,120}\b(?:plays?|played|portrays?|portrayed|stars?|starred|acts?|acted)\b(?!\s+for\b)", re.IGNORECASE),
+        {"stars_in", "features"},
+        set(),
+    ),
+    (
+        re.compile(r"\bwho\b[^?]{0,120}\bplays?\s+for\b|\bwhich\s+(?:team|club|organization)\b", re.IGNORECASE),
+        {"plays_for", "member_of"},
+        set(),
+    ),
+    (
+        re.compile(r"\b(?:nationality|citizenship|citizen\s+of)\b", re.IGNORECASE),
+        {"has_nationality", "origin_location"},
+        set(),
+    ),
+    (
+        re.compile(r"\b(?:population|inhabitants?|residents?)\b|\bhow\s+many\s+people\b", re.IGNORECASE),
+        {"has_population", "has_count"},
+        {"answer_is_object"},
+    ),
+    (
+        re.compile(r"\b(?:capacity|seats?|spectators?)\b|\bhow\s+many\b[^?]{0,80}\b(?:hold|accommodate)\b", re.IGNORECASE),
+        {"has_capacity", "has_count"},
+        {"answer_is_object"},
+    ),
+    (
+        re.compile(r"\b(?:percentage|percent|profit|revenue|earnings|worth|value)\b", re.IGNORECASE),
+        {"has_value"},
+        {"answer_is_object"},
+    ),
+    (
+        re.compile(r"\b(?:subsidiary|owned\s+by|owner\s+of|owns?)\b", re.IGNORECASE),
+        {"owned_by", "owns"},
+        set(),
+    ),
+    (
+        re.compile(r"\b(?:what|which)\s+charges?\b|\bcharged\s+with\s+what\b", re.IGNORECASE),
+        {"charged_with"},
+        {"answer_is_object"},
+    ),
+    (
+        re.compile(r"\b(?:occupation|profession|job)\b", re.IGNORECASE),
+        {"has_occupation"},
+        {"answer_is_object"},
+    ),
+    (
+        re.compile(r"\b(?:attend(?:ed)?|study|studied|educated|graduate(?:d)?)\b[^?]{0,80}\b(?:college|school|university)\b|\bwhich\s+(?:college|school|university)\b", re.IGNORECASE),
+        {"educated_at"},
+        {"answer_is_object"},
+    ),
+    (
+        re.compile(r"\b(?:headquartered|based)\s+in\b", re.IGNORECASE),
+        {"headquartered_in", "located_in"},
+        {"answer_is_object"},
+    ),
+    (
+        re.compile(r"\b(?:born|birth(?:day|place|date)?)\b", re.IGNORECASE),
+        {"born_in"},
+        {"answer_is_object"},
+    ),
+    (
+        re.compile(r"\b(?:which|what)\s+(?:genre|type|kind|class|category)\b|\bwhat\s+kind\s+of\b|\bis\s+(?:an?\s+)?what\b|\bfall\s+under\s+which\s+genre\b", re.IGNORECASE),
+        {"instance_of", "subclass_of", "defined_as"},
+        set(),
+    ),
+)
+
+
+@lru_cache(maxsize=16384)
+def _relation_signature_terms(value):
+    """Return lemmatized relation content without relying on registry aliases.
+
+    The registry intentionally groups close predicates (for example ``won`` and
+    ``awarded``) for graph analytics.  That is too coarse for conditioning a
+    question generator: a prompt whose relation says *awarded* must not train
+    against a gold question that asks who *won*.  Keeping the observed surface
+    separate makes this a semantic audit, rather than an ID-specific filter.
+    """
+    from . import graph_builder as gb
+
+    doc = gb.cached_nlp(normalize_space(str(value or "")).replace("_", " "))
+    return frozenset(
+        token.lemma_.casefold()
+        for token in doc
+        if not token.is_punct
+        and not token.is_space
+        and not token.is_stop
+        and token.lemma_.casefold() not in OPEN_RELATION_WEAK_LEMMAS
+        and len(token.lemma_) > 1
+    )
+
+
+@lru_cache(maxsize=8192)
+def _question_predicate_signature_terms(question):
+    """Extract only explicit predicate cues from a gold question.
+
+    Nouns immediately after ``what``/``which`` often describe the answer type
+    (``What spacecraft ...``), not the requested relation.  We therefore use
+    dependency-derived predicate cues only.  The question is an audit signal;
+    it never creates a graph edge or supplies a relation label.
+    """
+    question = normalize_space(question)
+    if not question:
+        return frozenset()
+    family = infer_question_family(question)
+    answer_type, _ = _question_answer_type_cue(question)
+    terms = set()
+    for candidate in _question_relation_candidates(question, answer_type, family):
+        if candidate.get("source") not in {
+            "dynamic_question_predicate",
+            "dynamic_question_light_verb",
+        }:
+            continue
+        terms.update(_relation_signature_terms(candidate.get("relation", "")))
+    # A direct content verb is an explicit relation cue even when the
+    # question-relation candidate builder declines to assign it a schema label.
+    # This keeps the audit lexical: ``What does X span?`` cannot silently use a
+    # graph frame whose observed verb is ``cross``.
+    from . import graph_builder as gb
+
+    for token in gb.cached_nlp(question):
+        lemma = token.lemma_.casefold()
+        if (
+            token.pos_ == "VERB"
+            and not token.is_stop
+            and lemma not in OPEN_RELATION_WEAK_LEMMAS
+            and len(lemma) > 1
+        ):
+            terms.add(lemma)
+    auxiliary_tail = re.search(
+        r"\b(?:do|does|did)\b[^?]{0,160}\b([A-Za-z][A-Za-z-]*)\s*\?$",
+        question,
+        flags=re.IGNORECASE,
+    )
+    if auxiliary_tail:
+        # Some compact WH questions make the final lexical verb an AUX in the
+        # small spaCy model.  Its surface still explicitly states the asked
+        # relation, so retain it for the relation audit.
+        terms.update(_relation_signature_terms(auxiliary_tail.group(1)))
+    return frozenset(terms)
+
+
+def _explicit_question_relation_intent_matches(relation, question, relation_direction):
+    """Return true when an existing high-confidence intent rule selects it."""
+    direction = normalize_space(relation_direction).casefold().replace(" ", "_")
+    for pattern, allowed_relations, allowed_directions in QUESTION_RELATION_INTENT_RULES:
+        if not pattern.search(normalize_space(question)):
+            continue
+        return bool(
+            relation in allowed_relations
+            and (not allowed_directions or not direction or direction in allowed_directions)
+        )
+    return False
+
+
+def _relation_surface_matches_question(predicate, observed_predicate, question, relation_direction):
+    """Check that a non-generic question predicate agrees with an edge surface."""
+    question_terms = _question_predicate_signature_terms(question)
+    if not question_terms:
+        return True
+    edge_terms = set(_relation_signature_terms(predicate))
+    edge_terms.update(_relation_signature_terms(observed_predicate))
+    if question_terms & edge_terms:
+        return True
+    return _explicit_question_relation_intent_matches(
+        _relation_key(predicate),
+        question,
+        relation_direction,
+    )
+
+
+_DYNAMIC_RELATION_TAILS = {
+    "about", "alongside", "around", "at", "by", "for", "from", "in",
+    "into", "of", "on", "over", "since", "to", "with", "within",
+}
+_TEMPORAL_DYNAMIC_TAILS = {"around", "at", "by", "in", "on", "since"}
+_LOCATION_DYNAMIC_TAILS = {"at", "from", "in", "into", "to", "within"}
+
+
+def _dynamic_relation_tail_matches_question(relation, question, relation_direction):
+    """Validate a dependency particle against the answer slot requested.
+
+    This is a structural guard, not a label allowlist.  A temporal answer can
+    legitimately be conditioned by ``in``/``on``/``by`` even if the question
+    omits that exact preposition.  Conversely, a WHO question cannot use an
+    incidental ``with`` frame to stand in for a role relation.
+    """
+    parts = [part for part in _relation_key(relation).split("_") if part]
+    if len(parts) < 2 or parts[-1] not in _DYNAMIC_RELATION_TAILS:
+        return True
+    tail = parts[-1]
+    question_terms = set(canonical_text(question).split())
+    if tail in question_terms:
+        return True
+    family = infer_question_family(question)
+    if family == "WHEN" and tail in _TEMPORAL_DYNAMIC_TAILS:
+        return True
+    if family == "WHERE" and tail in _LOCATION_DYNAMIC_TAILS:
+        return True
+    direction = normalize_space(relation_direction).casefold().replace(" ", "_")
+    return bool(tail == "by" and family == "WHO" and direction == "answer_is_object")
+
+
+def relation_compatible_with_question(
+    predicate,
+    question,
+    relation_direction="",
+    *,
+    observed_predicate="",
+    dynamic_evidence_relation=False,
+):
+    """Require an evidence-grounded graph relation to match question intent.
+
+    Dynamic relations are allowed only when a dependency frame created them from
+    evidence.  They remain forbidden for graph- or question-derived open
+    relations, preserving the closed registry as the default target schema.
+    """
+    from .pipeline_config import canonical_relation
+
+    info = canonical_relation(predicate)
+    registered = bool(info.get("relation_registered") and info.get("mcq_enabled"))
+    relation = normalize_space(
+        info.get("canonical_relation", predicate) if registered else predicate
+    ).casefold().replace(" ", "_")
+    if not registered and not dynamic_evidence_relation:
+        return False
+    if dynamic_evidence_relation and not _valid_open_relation(relation):
+        return False
+    if dynamic_evidence_relation and not _dynamic_relation_tail_matches_question(
+        relation,
+        question,
+        relation_direction,
+    ):
+        return False
+    if relation == "alias_of" and not re.search(
+        r"\b(?:alias|acronym|stand(?:s)?\s+for|another\s+name|"
+        r"known\s+as|called|nicknamed|nickname|term\s+for|name\s+for)\b",
+        normalize_space(question),
+        flags=re.IGNORECASE,
+    ):
+        return False
+
+    declared = {normalize_space(value).upper() for value in info.get("relation_question_types", [])}
+    family = infer_question_family(question)
+    expected = {
+        "WHEN": {"WHEN", "HOW_LONG"},
+        "WHERE": {"WHERE", "WHICH_LOCATION"},
+        "HOW_MANY": {"HOW_MANY", "HOW_MUCH"},
+        "WHY": {"WHY_CAUSE", "WHY_PURPOSE"},
+    }.get(family)
+    if registered and expected and declared and not (declared & expected):
+        return False
+
+    direction = normalize_space(relation_direction).casefold().replace(" ", "_")
+    for pattern, allowed_relations, allowed_directions in QUESTION_RELATION_INTENT_RULES:
+        if not pattern.search(normalize_space(question)):
+            continue
+        if relation not in allowed_relations:
+            return False
+        if allowed_directions and direction and direction not in allowed_directions:
+            return False
+
+    return _relation_surface_matches_question(
+        relation,
+        observed_predicate or predicate,
+        question,
+        relation_direction,
+    )
+
+
+def _edge_relation_compatible_with_question(
+    predicate,
+    question,
+    relation_direction="",
+    observed_predicate="",
+    edge=None,
+):
+    edge = edge or {}
+    return relation_compatible_with_question(
+        predicate,
+        question,
+        relation_direction=relation_direction,
+        observed_predicate=observed_predicate,
+        dynamic_evidence_relation=bool(edge.get("dynamic_evidence_relation")),
+    )
 
 
 def _evidence_answer_span(edge, answer, answer_start, context_text):
@@ -682,6 +1235,91 @@ def _evidence_answer_span(edge, answer, answer_start, context_text):
             })
             return metadata
 
+        processed_matches = list(re.finditer(
+            re.escape(normalize_space(answer)),
+            evidence,
+            flags=re.IGNORECASE,
+        ))
+        if len(processed_matches) == 1:
+            # A uniquely occurring answer in the extractor's resolved evidence
+            # keeps both relation arguments visible (for example the page title
+            # replacing ``It``).  Fall back to source provenance only when the
+            # coreference output duplicated or lost the answer.
+            local_match = processed_matches[0]
+            metadata.update({
+                "local_answer_start": local_match.start(),
+                "local_answer_end": local_match.end(),
+                "answer_surface": local_match.group(0),
+                "evidence_text": evidence,
+                "method": "evidence_text_match",
+                "valid": True,
+            })
+            return metadata
+
+        # Prefer the original provenance sentence when coreference resolution
+        # duplicated the answer or otherwise rewrote the selected edge text.
+        # This keeps the selected edge's own document/sentence grounding while
+        # giving masking one unambiguous answer occurrence whenever possible.
+        for record in edge.get("evidence_records", []) or []:
+            source_evidence = normalize_space(
+                record.get("text", "") or record.get("source_text", "")
+            )
+            source_match = re.search(
+                re.escape(normalize_space(answer)),
+                source_evidence,
+                flags=re.IGNORECASE,
+            )
+            if not source_match:
+                continue
+            metadata.update({
+                "local_answer_start": source_match.start(),
+                "local_answer_end": source_match.end(),
+                "answer_surface": source_match.group(0),
+                "evidence_text": source_evidence,
+                "method": "provenance_text_match",
+                "valid": True,
+            })
+            return metadata
+
+        # The selected graph edge may point at a later occurrence of the same
+        # answer than the dataset's first/gold occurrence.  If its own evidence
+        # contains the answer, keep that relation-grounded sentence instead of
+        # replacing it with an unrelated gold-offset sentence (for example,
+        # ``performed in radio`` versus an earlier ``radio comedian`` mention).
+        local_match = re.search(re.escape(normalize_space(answer)), evidence, flags=re.IGNORECASE)
+        if local_match:
+            metadata.update({
+                "local_answer_start": local_match.start(),
+                "local_answer_end": local_match.end(),
+                "answer_surface": local_match.group(0),
+                "evidence_text": evidence,
+                "method": "evidence_text_match",
+                "valid": True,
+            })
+            return metadata
+
+        for endpoint in (
+            edge.get("subject", ""),
+            edge.get("source_name", ""),
+            edge.get("object", ""),
+            edge.get("target_name", ""),
+        ):
+            endpoint = normalize_space(endpoint)
+            if not endpoint or not _endpoint_values_match(endpoint, answer):
+                continue
+            alias_match = re.search(re.escape(endpoint), evidence, flags=re.IGNORECASE)
+            if not alias_match:
+                continue
+            metadata.update({
+                "local_answer_start": alias_match.start(),
+                "local_answer_end": alias_match.end(),
+                "answer_surface": alias_match.group(0),
+                "evidence_text": evidence,
+                "method": "evidence_alias_match",
+                "valid": True,
+            })
+            return metadata
+
         sentence_start, sentence_end, sentence = _context_sentence_span(
             str(context_text or ""),
             context_start,
@@ -743,6 +1381,185 @@ def _normalized_text_list(values):
     return [value] if value else []
 
 
+RAW_EVIDENCE_FRAME_SOURCES = {
+    "spacy_single_pass",
+    "spacy_structural_modifier",
+}
+RAW_EVIDENCE_FRAME_MIN_GROUNDING = 0.84
+
+
+def _valid_evidence_frame_span(value, evidence):
+    if not isinstance(value, (list, tuple)) or len(value) != 2:
+        return False
+    try:
+        start, end = int(value[0]), int(value[1])
+    except (TypeError, ValueError):
+        return False
+    return 0 <= start < end <= len(evidence)
+
+
+def _evidence_relation_surface_is_contiguous(raw_surface, evidence):
+    """Report whether a multiword relation surface occurs in its evidence.
+
+    A dependency frame may pair a verb with an initial temporal phrase or a
+    later adjunct.  Keep that provenance signal for audit, but do not discard
+    the particle: temporal and passive frames remain useful SFT conditions.
+    Question compatibility below validates whether the particle makes sense
+    for the requested answer slot.
+    """
+    raw_surface = normalize_space(raw_surface)
+    tokens = re.findall(r"[A-Za-z][A-Za-z'-]*", raw_surface)
+    if not tokens:
+        return False
+    if len(tokens) == 1:
+        return True
+    pattern = r"\b" + r"\s+".join(re.escape(token) for token in tokens) + r"\b"
+    return bool(re.search(pattern, normalize_space(evidence), flags=re.IGNORECASE))
+
+
+def _raw_evidence_frame_projection(edge, nodes_by_id=None):
+    """Promote a verified dependency frame without looking at a QA label.
+
+    Claim Store deliberately retains useful but unregistered relations as graph
+    support.  For SFT alignment, a small subset is also a valid target: a
+    dependency frame with an accepted claim, verbatim endpoint spans, and a
+    direct semantic check.  The projection is computed exclusively from the
+    serialized raw edge, so a new corpus follows the same path without a
+    question-specific rule or an answer-grounded repair.
+    """
+    if not _edge_is_question_fact(edge):
+        return None
+    if edge.get("mcq_target_eligible") is not False:
+        return None
+    if not bool(edge.get("graph_support_eligible")):
+        return None
+    if normalize_space(edge.get("claim_status", "")).casefold() != "accepted":
+        return None
+    if any(bool(edge.get(key)) for key in ("negated", "modal", "attribution", "attributed")):
+        return None
+
+    evidence = _edge_evidence(edge)
+    if not evidence:
+        return None
+    sources = {
+        normalize_space(value).casefold()
+        for value in list(edge.get("sources", []) or [])
+        if normalize_space(value)
+    }
+    if not sources:
+        source = normalize_space(edge.get("source", "")).casefold()
+        if source:
+            sources.add(source)
+    # Merged claims are trustworthy only when every contributing extractor is
+    # one of the dependency-frame extractors covered by this contract.
+    if not sources or not sources.issubset(RAW_EVIDENCE_FRAME_SOURCES):
+        return None
+
+    grounding = dict(edge.get("relation_grounding", {}) or {})
+    method = normalize_space(grounding.get("method", "")).casefold()
+    try:
+        grounding_score = float(
+            edge.get("relation_grounding_score", grounding.get("confidence", 0.0)) or 0.0
+        )
+    except (TypeError, ValueError):
+        grounding_score = 0.0
+    if method not in RAW_EVIDENCE_FRAME_SOURCES or grounding_score < RAW_EVIDENCE_FRAME_MIN_GROUNDING:
+        return None
+    if not _valid_evidence_frame_span(edge.get("subject_span"), evidence):
+        return None
+    if not _valid_evidence_frame_span(edge.get("object_span"), evidence):
+        return None
+
+    nodes_by_id = nodes_by_id or {}
+    subject = _edge_subject_text(edge, nodes_by_id)
+    obj = _edge_object_text(edge, nodes_by_id)
+    raw_surface = normalize_space(
+        edge.get("predicate_surface", "")
+        or edge.get("observed_predicate", "")
+        or edge.get("predicate", edge.get("key", ""))
+    )
+    if not subject or not obj or not raw_surface:
+        return None
+
+    from . import graph_builder as gb
+    from .pipeline_config import canonical_relation, contextual_relation_entry
+    from .semantic_validation import relation_evidence_support
+
+    relation_surface_contiguous = _evidence_relation_surface_is_contiguous(
+        raw_surface,
+        evidence,
+    )
+    normalized = gb.normalize_predicate(raw_surface, obj, evidence)
+    relation_entry = contextual_relation_entry(
+        normalized,
+        object_text=obj,
+        evidence=evidence,
+    )
+    relation = normalize_space(relation_entry.get("canonical_id", ""))
+    registered = bool(
+        relation
+        and relation != "open_relation"
+        and not relation_entry.get("open_relation")
+    )
+    if registered:
+        if not relation_entry.get("mcq_enabled"):
+            return None
+        relation_info = canonical_relation(relation)
+        dynamic_evidence_relation = False
+        quality = "exact"
+    else:
+        relation = _normalize_open_relation_phrase(normalized)
+        if not _valid_open_relation(relation):
+            return None
+        relation_info = {
+            "canonical_relation": relation,
+            "relation_family": "evidence_frame",
+            "relation_inverse": None,
+            "relation_domain": [],
+            "relation_range": [],
+            "relation_question_types": [],
+            "relation_registered": False,
+            "mcq_enabled": True,
+        }
+        dynamic_evidence_relation = True
+        quality = "semantic"
+
+    supported, _, support_score = relation_evidence_support({
+        "subject": subject,
+        "subject_type": normalize_space(edge.get("subject_type", ""))
+        or _node_type(edge.get("source", ""), nodes_by_id),
+        "predicate": relation,
+        "object": obj,
+        "object_type": _edge_object_type(edge, nodes_by_id),
+        "evidence": evidence,
+    })
+    if not supported or float(support_score) < 0.65:
+        return None
+
+    projected_edge = {
+        **edge,
+        "key": relation,
+        "predicate": relation,
+        "canonical_relation": relation_info["canonical_relation"],
+        "observed_predicate": raw_surface,
+        "mcq_target_eligible": True,
+        "relation_source": "raw_evidence_frame_projection",
+        "relation_provenance": "evidence_only",
+        "relation_quality": quality,
+        "relation_confidence": max(grounding_score, float(support_score)),
+        "dynamic_evidence_relation": dynamic_evidence_relation,
+        "relation_grounding_verified": True,
+        "relation_surface_contiguous": relation_surface_contiguous,
+        "graph_projection": "raw_evidence_frame",
+        **relation_info,
+    }
+    return {
+        "edge": projected_edge,
+        "relation": relation,
+        "dynamic_evidence_relation": dynamic_evidence_relation,
+    }
+
+
 def _edge_candidate_for_answer(
     edge,
     answer,
@@ -753,11 +1570,19 @@ def _edge_candidate_for_answer(
     nodes_by_id,
     fallback_index=0,
     qa_id="",
+    allow_compositional_fallback=False,
 ):
+    from .provenance import provenance_fields
+
     if not _edge_is_question_fact(edge):
         return None
     if not _edge_evidence(edge):
         return None
+    projection = _raw_evidence_frame_projection(edge, nodes_by_id)
+    if edge.get("mcq_target_eligible") is False and projection is None:
+        return None
+    if projection is not None:
+        edge = projection["edge"]
     edge_qa_id = normalize_space(edge.get("qa_id", ""))
     if edge_qa_id and qa_id and edge_qa_id != qa_id:
         return None
@@ -789,16 +1614,28 @@ def _edge_candidate_for_answer(
     if answer_score < 0.55:
         return None
 
+    direct_subject_score = _score_text_match(answer, source_name)
+    direct_object_score = max(
+        _score_text_match(answer, object_text),
+        _score_text_match(answer, target_name),
+    )
+
     edge_id = _edge_id(edge, fallback_index)
-    predicate = normalize_space(edge.get("predicate", edge.get("key", "")))
-    if not _edge_relation_compatible_with_question(predicate, question):
-        return None
-    if object_score >= subject_score:
+    predicate, observed_predicate, relation_info = _edge_relation_fields(edge)
+    if direct_subject_score >= 0.75 and direct_object_score < 0.55:
+        answer_is_object = False
+    elif direct_object_score >= 0.75 and direct_subject_score < 0.55:
+        answer_is_object = True
+    else:
+        answer_is_object = object_score >= subject_score
+
+    if answer_is_object:
         answer_node_id = target_id or f"literal_{edge_id}"
         answer_node_name = object_text or target_name
         answer_type = object_type
         anchor_node_id = source_id
         anchor_text = source_name
+        anchor_type = _node_type(source_id, nodes_by_id)
         relation_direction = "answer_is_object"
         answer_aliases = list((nodes_by_id.get(target_id) or {}).get("aliases", []) or [])
     else:
@@ -807,12 +1644,38 @@ def _edge_candidate_for_answer(
         answer_type = _node_type(source_id, nodes_by_id)
         anchor_node_id = target_id or f"literal_{edge_id}"
         anchor_text = object_text or target_name
+        anchor_type = object_type
         relation_direction = "answer_is_subject"
         answer_aliases = list((nodes_by_id.get(source_id) or {}).get("aliases", []) or [])
+
+    answer_coverage = _answer_token_coverage(answer, answer_node_name)
+    if answer_coverage < 0.75:
+        return None
+    if not _relation_slot_matches_question(
+        relation_info,
+        relation_direction,
+        question,
+    ) and not allow_compositional_fallback:
+        return None
+    if not _edge_relation_compatible_with_question(
+        predicate,
+        question,
+        relation_direction=relation_direction,
+        observed_predicate=observed_predicate,
+        edge=edge,
+    ) and not allow_compositional_fallback:
+        return None
 
     raw_anchor_text = anchor_text
     anchor_node = nodes_by_id.get(anchor_node_id) or {}
     anchor_text = _preferred_anchor_text(raw_anchor_text, anchor_node)
+    question_actor = _question_actor_focus(question)
+    actor_binding = 0.0
+    if question_actor:
+        actor_binding = max(
+            _score_text_match(question_actor, source_name),
+            _score_text_match(question_actor, object_text or target_name),
+        )
     evidence = _edge_evidence(edge)
     anchor_candidate = _anchor_candidate(
         anchor_text,
@@ -838,8 +1701,12 @@ def _edge_candidate_for_answer(
         answer_start,
         question,
     )
-    if expanded_evidence and canonical_text(expanded_evidence) != canonical_text(
+    if (
+        not evidence_answer_span.get("valid")
+        and expanded_evidence
+        and canonical_text(expanded_evidence) != canonical_text(
         evidence_answer_span.get("evidence_text", "") or evidence
+        )
     ):
         expanded_edge = {**edge, "evidence": [expanded_evidence]}
         expanded_span = _evidence_answer_span(
@@ -860,7 +1727,6 @@ def _edge_candidate_for_answer(
     relation_quality = _relation_quality(edge, predicate)
     relation_quality_bonus = 0.04 if relation_quality == "exact" else 0.0
     extractor_confidence = _extractor_confidence(edge)
-    answer_coverage = _answer_token_coverage(answer, answer_node_name)
     answer_grounding = 1.0 if evidence_answer_span["valid"] else 0.0
     evidence_grounding = 0.70 * answer_grounding + 0.30 * anchor_candidate["evidence_grounding"]
     generic_relation_penalty = 0.16 if relation_level == "low" else 0.0
@@ -875,10 +1741,16 @@ def _edge_candidate_for_answer(
     oracle_edge_bonus = 0.0
     edge_origin = edge.get("graph_origin")
     if (
-        edge_origin in {"qa_supervised_oracle", "qa_converged_subgraph"}
+        edge_origin in {
+            "answer_grounded_evidence",
+            "qa_supervised_oracle",
+            "qa_converged_subgraph",
+        }
         and normalize_space(edge.get("qa_id", "")) == normalize_space(qa_id)
     ):
-        if edge_origin == "qa_converged_subgraph":
+        if edge_origin == "answer_grounded_evidence":
+            oracle_edge_bonus = 0.45
+        elif edge_origin == "qa_converged_subgraph":
             oracle_edge_bonus = (
                 0.45
                 if _relation_quality(edge, predicate) in {"exact", "semantic"}
@@ -899,6 +1771,7 @@ def _edge_candidate_for_answer(
         + 0.10 * anchor_candidate["entity_specificity"]
         + 0.10 * relation_question_overlap
         + 0.25 * actor_focus
+        + 0.30 * actor_binding
         + relation_quality_bonus
         + oracle_edge_bonus
         - generic_relation_penalty
@@ -907,6 +1780,8 @@ def _edge_candidate_for_answer(
         - partial_answer_penalty
         - actor_mismatch_penalty
     )
+    if allow_compositional_fallback:
+        score -= 0.12
     path_score_components = {
         "anchor_question_overlap": anchor_candidate["question_overlap"],
         "answer_alignment": round(float(answer_score), 4),
@@ -916,6 +1791,7 @@ def _edge_candidate_for_answer(
         "entity_specificity": anchor_candidate["entity_specificity"],
         "relation_question_overlap": round(relation_question_overlap, 4),
         "actor_focus": round(actor_focus, 4),
+        "actor_binding": round(actor_binding, 4),
         "oracle_edge_bonus": oracle_edge_bonus,
         "actor_mismatch_penalty": actor_mismatch_penalty,
         "relation_quality_bonus": relation_quality_bonus,
@@ -952,10 +1828,12 @@ def _edge_candidate_for_answer(
         "answer_aliases": answer_aliases,
         "anchor_node_id": anchor_node_id,
         "anchor_text": anchor_text,
+        "anchor_type": anchor_type or "CONCEPT",
         "raw_anchor_text": raw_anchor_text,
         "anchor_candidate": anchor_candidate,
         "anchor_candidates": declared_anchor_candidates,
         "target_relation": predicate,
+        "observed_predicate": observed_predicate,
         "relation_specificity": relation_level,
         "relation_specificity_score": round(relation_score, 4),
         "relation_quality": relation_quality,
@@ -971,7 +1849,8 @@ def _edge_candidate_for_answer(
             edge.get("relation_provenance", "")
             or relation_provenance_for(edge.get("relation_source", "") or "extractor_edge")
         ),
-        "canonical_relation": edge.get("canonical_relation", ""),
+        "dynamic_evidence_relation": bool(edge.get("dynamic_evidence_relation")),
+        "canonical_relation": relation_info.get("canonical_relation", predicate),
         "relation_direction": relation_direction,
         "supporting_edge_ids": supporting_edge_ids,
         "supporting_path": supporting_path,
@@ -982,6 +1861,8 @@ def _edge_candidate_for_answer(
         "path_score_components": path_score_components,
         "edge": edge,
         "graph_origin": edge.get("graph_origin", "raw_extractor_graph"),
+        "compositional_fallback": bool(allow_compositional_fallback),
+        **provenance_fields(edge),
     }
 
 
@@ -989,6 +1870,9 @@ def _triple_edges_from_result(result_or_graph):
     if not isinstance(result_or_graph, dict):
         return []
     output = []
+    from .pipeline_config import canonical_relation
+    from .provenance import provenance_fields
+
     for index, triple in enumerate(result_or_graph.get("triples", []) or []):
         subject = normalize_space(triple.get("subject", ""))
         predicate = normalize_space(triple.get("predicate", ""))
@@ -997,14 +1881,24 @@ def _triple_edges_from_result(result_or_graph):
         if not subject or not predicate or not obj or not evidence:
             continue
         edge_id = triple.get("claim_id") or stable_id(f"{subject}\t{predicate}\t{obj}\t{evidence}", prefix="triple")
+        relation_info = canonical_relation(
+            triple.get("canonical_relation", "") or predicate
+        )
+        canonical_predicate = (
+            relation_info.get("canonical_relation", "open_relation")
+            if relation_info.get("relation_registered")
+            else "open_relation"
+        )
         output.append({
             "id": edge_id,
             "source": f"triple_subject_{stable_id(subject, prefix='node')}",
             "source_name": subject,
             "subject": subject,
             "target": "",
-            "key": predicate,
-            "predicate": predicate,
+            "key": canonical_predicate,
+            "predicate": canonical_predicate,
+            "observed_predicate": triple.get("observed_predicate", predicate),
+            **relation_info,
             "object": obj,
             "object_type": triple.get("object_type", "") or triple.get("literal_value_type", ""),
             "edge_role": "fact_relation",
@@ -1014,7 +1908,10 @@ def _triple_edges_from_result(result_or_graph):
             "claim_id": triple.get("claim_id", ""),
             "claim_status": triple.get("claim_status", ""),
             "questionability_score": triple.get("questionability_score", ""),
+            "graph_support_eligible": bool(triple.get("graph_support_eligible", True)),
+            "mcq_target_eligible": bool(triple.get("mcq_target_eligible", True)),
             "triple_index": index,
+            **provenance_fields(triple),
         })
     return output
 
@@ -1029,9 +1926,81 @@ def _path_key(path):
     )
 
 
+def _path_connection_keys(path):
+    if not isinstance(path, (list, tuple)) or len(path) < 3:
+        return set()
+    return {
+        key
+        for key in (canonical_text(path[0]), canonical_text(path[2]))
+        if key
+    }
+
+
+def _path_endpoints(path):
+    if not isinstance(path, (list, tuple)) or len(path) < 3:
+        return []
+    return [normalize_space(path[0]), normalize_space(path[2])]
+
+
+def _endpoint_values_match(left, right):
+    left = html.unescape(normalize_space(left))
+    right = html.unescape(normalize_space(right))
+    left_key = canonical_text(left)
+    right_key = canonical_text(right)
+    if not left_key or not right_key:
+        return False
+    if left_key == right_key:
+        return True
+    if left_key in STOPWORDS or right_key in STOPWORDS:
+        return False
+    left_tokens = set(left_key.split())
+    right_tokens = set(right_key.split())
+    shorter_tokens = left_tokens if len(left_tokens) <= len(right_tokens) else right_tokens
+    longer_tokens = right_tokens if len(left_tokens) <= len(right_tokens) else left_tokens
+    if (
+        len(shorter_tokens) >= 2
+        and shorter_tokens < longer_tokens
+        and _score_text_match(left, right) >= 0.79
+    ):
+        return True
+    if left_key in right_key or right_key in left_key:
+        shorter = left_key if len(left_key.split()) <= len(right_key.split()) else right_key
+        if len(shorter.split()) >= 2 and _score_text_match(left, right) >= 0.80:
+            return True
+    return _score_text_match(left, right) >= 0.88
+
+
+def _paths_share_endpoint(left_path, right_path):
+    return any(
+        _endpoint_values_match(left, right)
+        for left in _path_endpoints(left_path)
+        for right in _path_endpoints(right_path)
+    )
+
+
+def _supporting_paths_connected(paths):
+    remaining = [path for path in paths if len(_path_connection_keys(path)) == 2]
+    if not remaining:
+        return False
+    connected = [remaining.pop(0)]
+    while remaining:
+        next_index = next(
+            (
+                index
+                for index, path in enumerate(remaining)
+                if any(_paths_share_endpoint(path, other) for other in connected)
+            ),
+            None,
+        )
+        if next_index is None:
+            return False
+        connected.append(remaining.pop(next_index))
+    return True
+
+
 def _edge_supporting_path(edge, nodes_by_id):
     subject = _edge_subject_text(edge, nodes_by_id)
-    predicate = normalize_space(edge.get("predicate", edge.get("key", "")))
+    predicate, _, _ = _edge_relation_fields(edge)
     obj = _edge_object_text(edge, nodes_by_id)
     if not subject or not predicate or not obj:
         return []
@@ -1055,6 +2024,18 @@ def _supporting_titles_from_metadata(dataset_metadata):
     if isinstance(titles, str):
         titles = [titles]
     return [normalize_space(title) for title in titles or [] if normalize_space(title)]
+
+
+def _supporting_fact_sentences_from_metadata(dataset_metadata):
+    sentences = []
+    for fact in dataset_metadata.get("supporting_facts", []) or []:
+        if isinstance(fact, dict):
+            sentence = normalize_space(fact.get("sentence", ""))
+        else:
+            sentence = normalize_space(fact)
+        if sentence:
+            sentences.append(sentence)
+    return list(dict.fromkeys(sentences))
 
 
 def _answer_leak_surfaces(answer, aliases):
@@ -1094,7 +2075,7 @@ def _path_leaks_answer(path, answer_surfaces):
 
 
 def _text_connection_key(text):
-    key = canonical_text(text)
+    key = canonical_text(html.unescape(normalize_space(text)))
     return f"text:{key}" if key else ""
 
 
@@ -1148,17 +2129,100 @@ def _title_support_score(path, evidence, supporting_titles):
     if not supporting_titles:
         return 0.0
     haystack = " ".join([*(path or []), evidence])
-    haystack_key = canonical_text(haystack)
+    haystack_key = canonical_text(html.unescape(haystack))
     scores = []
     for title in supporting_titles:
-        title_key = canonical_text(title)
+        title_key = canonical_text(html.unescape(title))
         if not title_key:
             continue
         if title_key in haystack_key:
             scores.append(1.0)
         else:
-            scores.append(token_f1(title, haystack))
+            scores.append(token_f1(html.unescape(title), html.unescape(haystack)))
     return max(scores or [0.0])
+
+
+def _covered_supporting_titles(path, evidence, supporting_titles):
+    haystack = html.unescape(" ".join([*(path or []), evidence]))
+    covered = []
+    for title in supporting_titles:
+        title_key = canonical_text(html.unescape(title))
+        if not title_key:
+            continue
+        haystack_key = canonical_text(haystack)
+        if title_key in haystack_key or token_f1(title, haystack) >= 0.72:
+            covered.append(title)
+    return covered
+
+
+_SUPPORT_FOCUS_STOPWORDS = {
+    "a", "an", "and", "are", "as", "at", "by", "did", "do", "does", "for",
+    "from", "had", "has", "have", "how", "if", "in", "into", "is", "of",
+    "on", "or", "the", "this", "these", "to", "was", "were", "what", "when",
+    "where", "which", "who", "why", "with",
+}
+_SUPPORT_FOCUS_CONNECTORS = {
+    "and", "de", "del", "der", "di", "la", "le", "of", "the", "van", "von",
+}
+
+
+def _question_support_focus_spans(question):
+    """Return proper-name spans that a Hotpot support graph should preserve."""
+    tokens = [
+        match.group(0).strip(" \t\r\n,;:?!()[]{}\"'`")
+        for match in re.finditer(
+            r"[^\W_][^\s,;:?!()\[\]{}<>/\\|]*",
+            normalize_space(question),
+            flags=re.UNICODE,
+        )
+    ]
+    spans = []
+    current = []
+
+    def flush():
+        nonlocal current
+        while current and canonical_text(current[0]).strip(".") in _SUPPORT_FOCUS_CONNECTORS:
+            current = current[1:]
+        while current and canonical_text(current[-1]).strip(".") in _SUPPORT_FOCUS_CONNECTORS:
+            current = current[:-1]
+        if current:
+            spans.append(normalize_space(" ".join(current)))
+        current = []
+
+    for token in tokens:
+        key = canonical_text(token).strip(".")
+        letters = [char for char in token if char.isalpha()]
+        proper = bool(
+            token
+            and key not in _SUPPORT_FOCUS_STOPWORDS
+            and (
+                (token[0].isupper() and any(char.islower() for char in token[1:]))
+                or (len(letters) >= 2 and all(char.isupper() for char in letters))
+                or (any(char.isdigit() for char in token) and len(key) >= 4)
+            )
+        )
+        if proper:
+            current.append(token)
+        elif current and key in _SUPPORT_FOCUS_CONNECTORS:
+            current.append(token)
+        else:
+            flush()
+    flush()
+    return list(dict.fromkeys(span for span in spans if span))
+
+
+def _support_focus_span_present(span, support_parts):
+    support_key = canonical_text(" ".join(str(part) for part in support_parts if part))
+    span_key = canonical_text(span)
+    if not span_key or span_key in support_key:
+        return True
+    support_tokens = set(support_key.split())
+    span_tokens = {
+        token for token in span_key.split()
+        if token not in _SUPPORT_FOCUS_CONNECTORS
+        and token not in _SUPPORT_FOCUS_STOPWORDS
+    }
+    return bool(span_tokens and span_tokens <= support_tokens)
 
 
 def _auxiliary_support_candidate(
@@ -1168,12 +2232,17 @@ def _auxiliary_support_candidate(
     used_edge_ids,
     used_path_keys,
     seed_keys,
+    seed_paths,
     question,
     answer_surfaces,
     supporting_titles,
     nodes_by_id,
     qa_id,
+    allow_answer_path=False,
+    preferred_relation="",
 ):
+    from .provenance import provenance_fields
+
     if not _edge_is_question_fact(edge):
         return None
     evidence = _edge_evidence(edge)
@@ -1191,15 +2260,36 @@ def _auxiliary_support_candidate(
     path_key = _path_key(path)
     if path_key in used_path_keys:
         return None
-    if _path_leaks_answer(path, answer_surfaces):
+    relation, _, _ = _edge_relation_fields(edge)
+    same_relation = bool(
+        preferred_relation
+        and _relation_key(relation) == _relation_key(preferred_relation)
+    )
+    if _path_leaks_answer(path, answer_surfaces) and not allow_answer_path:
         return None
 
     edge_keys = _edge_connection_keys(edge, nodes_by_id)
-    connected = bool(seed_keys & edge_keys)
+    connected = bool(seed_keys & edge_keys) or any(
+        _paths_share_endpoint(path, seed_path) for seed_path in seed_paths
+    )
     question_relevance = _edge_question_relevance(edge, question, nodes_by_id)
     relation_overlap = _relation_question_overlap(path[1], question)
     evidence_overlap = token_f1(question, evidence)
-    title_score = _title_support_score(path, evidence, supporting_titles)
+    edge_provenance = provenance_fields(edge)
+    provenance_title_keys = {
+        normalize_space(title).casefold()
+        for title in edge_provenance.get("document_titles", []) or []
+        if normalize_space(title)
+    }
+    covered_titles = [
+        title for title in supporting_titles
+        if normalize_space(title).casefold() in provenance_title_keys
+    ]
+    if edge_provenance.get("evidence_records"):
+        title_score = 1.0 if covered_titles else 0.0
+    else:
+        title_score = _title_support_score(path, evidence, supporting_titles)
+        covered_titles = _covered_supporting_titles(path, evidence, supporting_titles)
     relation_score, relation_level = relation_specificity(path[1])
     confidence = _extractor_confidence(edge)
     score = (
@@ -1241,6 +2331,10 @@ def _auxiliary_support_candidate(
         "relation_specificity": relation_level,
         "relation_specificity_score": round(relation_score, 4),
         "selection_reasons": reasons,
+        "covered_supporting_titles": covered_titles,
+        "same_relation_as_primary": same_relation,
+        "connection_keys": sorted(edge_keys),
+        **edge_provenance,
     }
 
 
@@ -1254,6 +2348,8 @@ def _supporting_subgraph_from_candidate(
     dataset_metadata,
     qa_id,
 ):
+    from .provenance import provenance_fields
+
     if not best_edge:
         return {
             "supporting_edge_ids": [],
@@ -1261,6 +2357,18 @@ def _supporting_subgraph_from_candidate(
             "supporting_evidence_sentences": [],
             "supporting_subgraph_candidates": [],
             "supporting_subgraph_strategy": "none",
+            "supporting_subgraph_connected": False,
+            "supporting_evidence_complete": False,
+            "covered_supporting_titles": [],
+            "missing_supporting_titles": [],
+            "supporting_title_coverage_complete": True,
+            "supporting_answer_variants": [],
+            "supporting_evidence_ids": [],
+            "supporting_document_ids": [],
+            "supporting_document_titles": [],
+            "supporting_evidence_records": [],
+            "supporting_document_count": 0,
+            "supporting_provenance_complete": False,
         }
 
     base_paths = _normalized_supporting_paths(best_edge.get("supporting_path", []))
@@ -1273,25 +2381,117 @@ def _supporting_subgraph_from_candidate(
     if primary_evidence:
         base_evidence = [primary_evidence, *base_evidence]
     base_evidence = list(dict.fromkeys(value for value in base_evidence if value))
-    if len(base_paths) > 1:
+
+    supporting_titles = _supporting_titles_from_metadata(dataset_metadata)
+    question_focus_spans = _question_support_focus_spans(question)
+
+    def finalize(paths, edge_ids, evidence_sentences, selected_candidates, strategy):
+        from .provenance import merge_evidence_records, provenance_fields
+
+        evidence_sentences = list(dict.fromkeys(
+            value for value in evidence_sentences if value
+        ))
+        provenance_records = merge_evidence_records(
+            best_edge.get("evidence_records", []) or [],
+            *(candidate.get("evidence_records", []) or [] for candidate in selected_candidates),
+        )
+        provenance = provenance_fields({
+            "evidence_records": provenance_records,
+            "evidence_ids": list(best_edge.get("evidence_ids", []) or [])
+            + [
+                evidence_id
+                for candidate in selected_candidates
+                for evidence_id in candidate.get("evidence_ids", []) or []
+            ],
+            "document_ids": list(best_edge.get("document_ids", []) or [])
+            + [
+                document_id
+                for candidate in selected_candidates
+                for document_id in candidate.get("document_ids", []) or []
+            ],
+            "document_titles": list(best_edge.get("document_titles", []) or [])
+            + [
+                title
+                for candidate in selected_candidates
+                for title in candidate.get("document_titles", []) or []
+            ],
+            "supporting_evidence_ids": list(best_edge.get("supporting_evidence_ids", []) or [])
+            + [
+                evidence_id
+                for candidate in selected_candidates
+                for evidence_id in candidate.get("supporting_evidence_ids", []) or []
+            ],
+        })
+        covered_titles = set()
+        provenance_titles = {
+            normalize_space(title).casefold(): normalize_space(title)
+            for title in provenance.get("document_titles", [])
+            if normalize_space(title)
+        }
+        for supporting_title in supporting_titles:
+            if normalize_space(supporting_title).casefold() in provenance_titles:
+                covered_titles.add(supporting_title)
+        # Legacy artifacts have no provenance.  Keep title heuristics only for
+        # that compatibility path; new artifacts use exact document metadata.
+        if not provenance.get("evidence_records"):
+            for path in paths:
+                for evidence in evidence_sentences:
+                    covered_titles.update(
+                        _covered_supporting_titles(path, evidence, supporting_titles)
+                    )
+        missing_titles = [
+            title for title in supporting_titles if title not in covered_titles
+        ]
+        answer_variants = []
+        for path in paths:
+            for endpoint in _path_endpoints(path):
+                if (
+                    canonical_text(endpoint) != canonical_text(answer)
+                    and _endpoint_values_match(endpoint, answer)
+                ):
+                    answer_variants.append(endpoint)
         return {
-            "supporting_edge_ids": base_ids,
-            "supporting_path": base_paths,
-            "supporting_evidence_sentences": base_evidence,
-            "supporting_subgraph_candidates": [],
-            "supporting_subgraph_strategy": (
-                best_edge.get("supporting_subgraph_strategy", "") or "declared_subgraph"
+            "supporting_edge_ids": edge_ids,
+            "supporting_path": paths,
+            "supporting_evidence_sentences": evidence_sentences,
+            "supporting_subgraph_candidates": selected_candidates,
+            "supporting_subgraph_strategy": strategy,
+            "supporting_subgraph_connected": _supporting_paths_connected(paths),
+            "supporting_evidence_complete": bool(
+                evidence_sentences
+                and all(
+                    candidate.get("evidence_sentence")
+                    for candidate in selected_candidates
+                )
+            ),
+            "covered_supporting_titles": sorted(covered_titles),
+            "missing_supporting_titles": missing_titles,
+            "supporting_title_coverage_complete": not missing_titles,
+            "supporting_answer_variants": list(dict.fromkeys(answer_variants)),
+            "supporting_evidence_ids": provenance.get("evidence_ids", []),
+            "supporting_document_ids": provenance.get("document_ids", []),
+            "supporting_document_titles": provenance.get("document_titles", []),
+            "supporting_evidence_records": provenance.get("evidence_records", []),
+            "supporting_document_count": len(provenance.get("document_ids", [])),
+            "supporting_provenance_complete": bool(
+                provenance.get("evidence_ids")
+                and provenance.get("document_ids")
             ),
         }
 
+    if len(base_paths) > 1:
+        return finalize(
+            base_paths,
+            base_ids,
+            base_evidence,
+            [],
+            (
+                best_edge.get("supporting_subgraph_strategy", "") or "declared_subgraph"
+            ),
+        )
+
     if not _is_hotpotqa_alignment(dataset_metadata):
-        return {
-            "supporting_edge_ids": base_ids,
-            "supporting_path": base_paths,
-            "supporting_evidence_sentences": base_evidence,
-            "supporting_subgraph_candidates": [],
-            "supporting_subgraph_strategy": "single_edge",
-        }
+        return finalize(base_paths, base_ids, base_evidence, [], "single_edge")
 
     used_edge_ids = set(base_ids)
     used_path_keys = {_path_key(path) for path in base_paths}
@@ -1300,7 +2500,9 @@ def _supporting_subgraph_from_candidate(
         answer,
         best_edge.get("answer_aliases", []),
     )
-    supporting_titles = _supporting_titles_from_metadata(dataset_metadata)
+    hotpot_type = normalize_space(dataset_metadata.get("hotpotqa_type", "")).casefold()
+    is_comparison = hotpot_type == "comparison"
+    preferred_relation = best_edge.get("target_relation", "")
 
     candidates = []
     for index, edge in enumerate(edges):
@@ -1310,52 +2512,126 @@ def _supporting_subgraph_from_candidate(
             used_edge_ids=used_edge_ids,
             used_path_keys=used_path_keys,
             seed_keys=seed_keys,
+            seed_paths=base_paths,
             question=question,
             answer_surfaces=answer_surfaces,
             supporting_titles=supporting_titles,
             nodes_by_id=nodes_by_id,
             qa_id=qa_id,
+            allow_answer_path=True,
+            preferred_relation=preferred_relation,
         )
         if candidate:
             candidates.append(candidate)
 
-    candidates = sorted(
-        candidates,
-        key=lambda item: (
-            item.get("connected_to_seed", False),
-            item.get("title_support_score", 0.0),
-            item.get("score", 0.0),
-            item.get("question_relevance_score", 0.0),
-        ),
-        reverse=True,
-    )
     paths = list(base_paths)
     edge_ids = list(base_ids)
     selected_path_keys = {_path_key(path) for path in paths}
     evidence_sentences = list(base_evidence)
     selected_candidates = []
-    for candidate in candidates:
-        if len(paths) >= MAX_SUPPORTING_SUBGRAPH_EDGES:
+    frontier = {
+        _text_connection_key(endpoint)
+        for path in paths
+        for endpoint in _path_endpoints(path)
+        if _text_connection_key(endpoint)
+    }
+    covered_titles = set()
+    base_provenance = provenance_fields(best_edge)
+    base_provenance_titles = {
+        normalize_space(title).casefold()
+        for title in base_provenance.get("document_titles", []) or []
+        if normalize_space(title)
+    }
+    if base_provenance.get("evidence_records"):
+        covered_titles.update(
+            title for title in supporting_titles
+            if normalize_space(title).casefold() in base_provenance_titles
+        )
+    else:
+        for path in paths:
+            for evidence in evidence_sentences:
+                covered_titles.update(
+                    _covered_supporting_titles(path, evidence, supporting_titles)
+                )
+    selected_support_parts = [
+        *evidence_sentences,
+        *(endpoint for path in paths for endpoint in _path_endpoints(path)),
+        *list(base_provenance.get("document_titles", []) or []),
+    ]
+    remaining = list(candidates)
+    while remaining and len(paths) < MAX_SUPPORTING_SUBGRAPH_EDGES:
+        uncovered_focus_spans = [
+            span for span in question_focus_spans
+            if not _support_focus_span_present(span, selected_support_parts)
+        ]
+        if (
+            supporting_titles
+            and all(title in covered_titles for title in supporting_titles)
+            and not uncovered_focus_spans
+        ):
             break
+        connectable = [
+            candidate for candidate in remaining
+            if (
+                frontier & set(candidate.get("connection_keys", []))
+                or any(
+                    _paths_share_endpoint(candidate.get("path", []), selected_path)
+                    for selected_path in paths
+                )
+            )
+        ]
+        if not connectable:
+            break
+        candidate = max(
+            connectable,
+            key=lambda item: (
+                bool(set(item.get("covered_supporting_titles", [])) - covered_titles),
+                sum(
+                    _support_focus_span_present(
+                        span,
+                        [
+                            item.get("evidence_sentence", ""),
+                            *item.get("path", []),
+                            *list(item.get("document_titles", []) or []),
+                        ],
+                    )
+                    for span in uncovered_focus_spans
+                ),
+                bool(is_comparison and item.get("same_relation_as_primary")),
+                item.get("title_support_score", 0.0),
+                item.get("score", 0.0),
+                item.get("question_relevance_score", 0.0),
+            ),
+        )
+        remaining.remove(candidate)
         path_key = _path_key(candidate["path"])
         if candidate["edge_id"] in edge_ids or path_key in selected_path_keys:
             continue
         edge_ids.append(candidate["edge_id"])
         paths.append(candidate["path"])
         selected_path_keys.add(path_key)
+        frontier.update(candidate.get("connection_keys", []))
         if candidate.get("evidence_sentence"):
             evidence_sentences.append(candidate["evidence_sentence"])
+            selected_support_parts.append(candidate["evidence_sentence"])
+        selected_support_parts.extend(candidate.get("path", []))
+        selected_support_parts.extend(candidate.get("document_titles", []) or [])
+        candidate = {**candidate, "connected_to_selected_subgraph": True}
         selected_candidates.append(candidate)
+        covered_titles.update(candidate.get("covered_supporting_titles", []))
 
-    evidence_sentences = list(dict.fromkeys(value for value in evidence_sentences if value))
-    strategy = "hotpotqa_expanded" if len(paths) > len(base_paths) else "hotpotqa_single_edge"
-    return {
-        "supporting_edge_ids": edge_ids,
-        "supporting_path": paths,
-        "supporting_evidence_sentences": evidence_sentences,
-        "supporting_subgraph_candidates": selected_candidates,
-        "supporting_subgraph_strategy": strategy,
-    }
+    prefix = "hotpotqa_comparison" if is_comparison else "hotpotqa_bridge"
+    completeness = "complete" if all(
+        title in covered_titles for title in supporting_titles
+    ) else "incomplete"
+    strategy = f"{prefix}_connected_{completeness}"
+    return finalize(
+        paths,
+        edge_ids,
+        evidence_sentences,
+        selected_candidates,
+        strategy,
+    )
 
 
 def _alignment_candidate_key(candidate):
@@ -1369,6 +2645,152 @@ def _alignment_candidate_key(candidate):
         canonical_text(obj),
         candidate.get("relation_direction", ""),
     )
+
+
+def _ordered_compositional_paths(paths, answer):
+    remaining = [
+        list(path[:3])
+        for path in paths or []
+        if isinstance(path, (list, tuple)) and len(path) >= 3
+    ]
+    if len(remaining) < 2:
+        return []
+    answer_key = canonical_text(answer)
+    terminal = next(
+        (path for path in remaining if canonical_text(path[2]) == answer_key),
+        None,
+    )
+    if terminal is None:
+        return []
+    ordered = [terminal]
+    remaining.remove(terminal)
+    while remaining:
+        current_start = canonical_text(ordered[0][0])
+        previous = next(
+            (path for path in remaining if canonical_text(path[2]) == current_start),
+            None,
+        )
+        if previous is None:
+            break
+        ordered.insert(0, previous)
+        remaining.remove(previous)
+    if len(ordered) >= 2:
+        return ordered
+
+    # Some bridge questions identify the answer as the intersection of two
+    # facts instead of the terminal node of a directed chain, e.g. a film
+    # features ANSWER and ANSWER portrays a named character.
+    incident = [
+        path for path in remaining + ordered
+        if _endpoint_values_match(path[0], answer)
+        or _endpoint_values_match(path[2], answer)
+    ]
+    distinct = []
+    seen = set()
+    for path in sorted(
+        incident,
+        key=lambda item: not _endpoint_values_match(item[2], answer),
+    ):
+        key = _path_key(path)
+        if key in seen:
+            continue
+        seen.add(key)
+        distinct.append(path)
+    return distinct if len(distinct) >= 2 else []
+
+
+def _node_id_for_surface(value, nodes_by_id):
+    value_key = canonical_text(value)
+    for node_id, node in nodes_by_id.items():
+        if any(canonical_text(candidate) == value_key for candidate in _node_values(node)):
+            return node_id
+    return ""
+
+
+def _apply_compositional_path(
+    best_edge,
+    supporting_subgraph,
+    answer,
+    nodes_by_id,
+    *,
+    answer_start=None,
+    context_text="",
+):
+    ordered_paths = _ordered_compositional_paths(
+        supporting_subgraph.get("supporting_path", []),
+        answer,
+    )
+    if not ordered_paths:
+        return False
+    root_text = normalize_space(ordered_paths[0][0])
+    root_id = _node_id_for_surface(root_text, nodes_by_id)
+    relations = [normalize_space(path[1]) for path in ordered_paths]
+    best_edge.update({
+        "anchor_node_id": root_id,
+        "anchor_text": root_text,
+        "anchor_type": _node_type(root_id, nodes_by_id) if root_id else "CONCEPT",
+        "raw_anchor_text": root_text,
+        "target_relation": "composed_path",
+        "observed_predicate": " -> ".join(relations),
+        "canonical_relation": "composed_path",
+        "relation_direction": "answer_is_object",
+        "relation_specificity": "high",
+        "relation_specificity_score": 1.0,
+        "relation_quality": "exact",
+        "relation_confidence": min(
+            1.0,
+            max(0.75, float(best_edge.get("relation_confidence", 0.0) or 0.0)),
+        ),
+        "relation_source": "graph_path_composition",
+        "relation_provenance": "evidence_only",
+        "dynamic_evidence_relation": False,
+        "compositional_query": True,
+        "reasoning_relations": relations,
+        "supporting_path": ordered_paths,
+        "supporting_subgraph_strategy": supporting_subgraph.get(
+            "supporting_subgraph_strategy", "graph_path_composition"
+        ),
+    })
+    supporting_subgraph["supporting_path"] = ordered_paths
+    supporting_subgraph["compositional_query"] = True
+    supporting_subgraph["reasoning_relations"] = relations
+
+    # For an intersection query, prefer the selected fact whose object is the
+    # exact answer as primary masking evidence.  The other fact can identify
+    # the same person by a longer alias, which cannot reconstruct the gold
+    # answer surface after replacing [ANSWER].
+    answer_path = next(
+        (path for path in ordered_paths if _endpoint_values_match(path[2], answer)),
+        None,
+    )
+    if answer_path is not None:
+        answer_path_key = _path_key(answer_path)
+        answer_candidate = next(
+            (
+                candidate
+                for candidate in supporting_subgraph.get("supporting_subgraph_candidates", []) or []
+                if _path_key(candidate.get("path", [])) == answer_path_key
+            ),
+            None,
+        )
+        if answer_candidate and answer_candidate.get("evidence_sentence"):
+            evidence = answer_candidate["evidence_sentence"]
+            evidence_edge = {
+                "subject": answer_path[0],
+                "object": answer_path[2],
+                "evidence": [evidence],
+                "evidence_records": answer_candidate.get("evidence_records", []),
+            }
+            span = _evidence_answer_span(
+                evidence_edge,
+                answer,
+                answer_start,
+                context_text,
+            )
+            if span.get("valid"):
+                best_edge["evidence_sentence"] = span.get("evidence_text", "") or evidence
+                best_edge["evidence_answer_span"] = span
+    return True
 
 
 BOUNDARY_VARIANT_RELATIONS = {
@@ -1501,13 +2923,53 @@ def _relation_question_overlap(predicate, question):
     return overlap
 
 
+@lru_cache(maxsize=8192)
 def _question_actor_focus(question):
+    """Return an explicitly named grammatical actor in a WH question.
+
+    The focus is used only to disambiguate competing raw evidence edges.  A
+    generic phrase such as "the author" is intentionally ignored, while names
+    and titled roles (``the Pope``, ``ABC's flagship stations``) must bind to
+    one endpoint of the selected graph frame.
+    """
+    question = normalize_space(question)
+    if not question:
+        return ""
     match = re.match(
         r"^what did\s+(.+?)\s+do\b",
-        normalize_space(question),
+        question,
         flags=re.IGNORECASE,
     )
-    return normalize_space(match.group(1)) if match else ""
+    if match:
+        value = normalize_space(match.group(1))
+        if re.search(r"\b[A-Z][A-Za-z0-9'-]*\b|\b[A-Z]{2,}\b", value):
+            return value
+
+    from . import graph_builder as gb
+
+    doc = gb.cached_nlp(question)
+    for verb in doc:
+        if verb.pos_ != "VERB":
+            continue
+        subjects = [
+            child
+            for child in verb.children
+            if child.dep_ in {"nsubj", "nsubjpass", "csubj"}
+        ]
+        for subject in subjects:
+            chunks = [
+                chunk
+                for chunk in doc.noun_chunks
+                if chunk.start <= subject.i < chunk.end
+            ]
+            span = max(chunks, key=lambda chunk: chunk.end - chunk.start) if chunks else doc[subject.i:subject.i + 1]
+            value = normalize_space(span.text)
+            key = canonical_text(value)
+            if not value or key in PRONOUN_ANCHORS or key in QUESTION_SLOT_DROP_TERMS:
+                continue
+            if re.search(r"\b[A-Z][A-Za-z0-9'-]*\b|\b[A-Z]{2,}\b", value):
+                return value
+    return ""
 
 
 def _actor_focus_score(question, anchor):
@@ -1551,6 +3013,8 @@ def infer_question_family(question):
         return "HOW_MANY"
     if key.startswith("how tall") or key.startswith("how old"):
         return "HOW_MANY"
+    if re.search(r"\bwhat\s+(?:percentage|percent)\b", key):
+        return "HOW_MANY"
     if re.search(r"\b(?:what|which)\s+(?:year|years|date|day)\b|\bin\s+what\s+years?\b|\bon\s+what\s+(?:date|day)\b", key):
         return "WHEN"
     if re.search(r"\b(?:what|which)\s+(?:century|decade|period|era)\b|\b(?:during|around)\s+what\s+time\b", key):
@@ -1562,7 +3026,7 @@ def infer_question_family(question):
     ):
         return "WHERE"
     first = key.split()[0] if key else ""
-    return {
+    direct_family = {
         "who": "WHO",
         "whom": "TO_WHOM",
         "what": "WHAT",
@@ -1571,7 +3035,31 @@ def infer_question_family(question):
         "when": "WHEN",
         "why": "WHY",
         "how": "HOW",
-    }.get(first, "UNKNOWN")
+    }.get(first)
+    if direct_family:
+        return direct_family
+    embedded = list(re.finditer(
+        r"\b(how\s+many|how\s+much|who|whom|what|which|where|when|why)\b",
+        key[:240],
+    ))
+    if not embedded:
+        return "UNKNOWN"
+    # In indirect questions, the answer slot commonly appears at the end while
+    # an earlier relative clause contains another wh-word.  For example,
+    # ``an actor who ... performed in what?`` asks for the final ``what`` slot,
+    # not for the actor introduced by ``who``.
+    answer_slot = embedded[-1]
+    return {
+        "how many": "HOW_MANY",
+        "how much": "HOW_MANY",
+        "who": "WHO",
+        "whom": "TO_WHOM",
+        "what": "WHAT",
+        "which": "WHICH",
+        "where": "WHERE",
+        "when": "WHEN",
+        "why": "WHY",
+    }[answer_slot.group(1)]
 
 
 def _question_answer_type_cue(question):
@@ -1598,6 +3086,16 @@ def _question_answer_type_cue(question):
         return "CAUSE", 0.86
     if re.search(r"\bwhat\s+weather\s+conditions?\b", key):
         return "ATTRIBUTE", 0.84
+    if re.search(r"\b(?:what|which)\s+languages?\b", key):
+        return "LANGUAGE", 0.92
+    if re.search(r"\b(?:what|which)\s+(?:chemical\s+)?elements?\b", key):
+        return "CHEMICAL_ELEMENT", 0.92
+    if re.search(r"\b(?:what|which)\s+(?:river|stream|tributary|waterway|sea|ocean|lake)\b", key):
+        return "BODY_OF_WATER", 0.90
+    if re.search(r"\b(?:what|which)\s+(?:television|tv)\s+(?:show|program|programme|series)\b", key):
+        return "WORK_OF_ART", 0.90
+    if re.search(r"\b(?:what|which)\s+(?:streaming\s+)?(?:network|service|platform|broadcaster)\b", key):
+        return "ORGANIZATION", 0.88
     if re.search(r"\b(?:what|which)\s+(?:company|organization|organisation|agency|association|institution|university|league|club|group)\b", key):
         return "ORGANIZATION", 0.88
     if re.search(r"\b(?:what|which)\s+.*\b(?:leaders?|units?|communities|organisms?)\b", key):
@@ -1661,7 +3159,38 @@ def _question_answer_type_cue(question):
     return "", 0.0
 
 
+def question_answer_type_cue(question):
+    return _question_answer_type_cue(question)
+
+
+QUESTION_CUE_COMPATIBLE_TYPES = {
+    "BODY_OF_WATER": {"BODY_OF_WATER", "LOCATION"},
+    "CHEMICAL_ELEMENT": {"CHEMICAL_ELEMENT", "CONCEPT"},
+    "DATE_TIME": {"DATE_TIME", "DURATION"},
+    "FACILITY": {"FACILITY", "LOCATION"},
+    "GROUP": {"GROUP", "ORGANIZATION"},
+    "LANGUAGE": {"LANGUAGE", "WORD", "CONCEPT"},
+    "LOCATION": {"LOCATION", "FACILITY", "BODY_OF_WATER"},
+    "NUMBER": {"NUMBER", "PERCENT"},
+    "ORGANIZATION": {"ORGANIZATION", "GROUP"},
+    # English ``who`` can legitimately ask for an organization acting as an
+    # agent (``Who acquired the rights?`` -> a publisher).  Preserve an exact
+    # graph ORGANIZATION type instead of coercing it to PERSON.
+    "PERSON": {"PERSON", "ORGANIZATION"},
+    "WORK_OF_ART": {"WORK_OF_ART"},
+}
+
+
+def answer_type_compatible_with_question_cue(answer_type, cue_type):
+    answer_type = normalize_answer_type(answer_type)
+    cue_type = normalize_answer_type(cue_type)
+    compatible = QUESTION_CUE_COMPATIBLE_TYPES.get(cue_type)
+    return not compatible or answer_type in compatible
+
+
 def _rule_based_answer_type(answer, evidence=""):
+    from . import graph_builder as gb
+
     answer = normalize_space(answer)
     key = answer.casefold()
     context = normalize_space(evidence).casefold()
@@ -1696,9 +3225,26 @@ def _rule_based_answer_type(answer, evidence=""):
         key,
     ):
         return "NUMBER", 0.82
-    if re.search(r"\b(?:peninsula|island|city|country|state|province|borough|county|district|region|valley|mountain|river|sea|ocean)\b", key):
+    if re.search(r"\b(?:river|stream|tributary|waterway|sea|ocean|lake)\b", key):
+        return "BODY_OF_WATER", 0.84
+    if re.search(r"\b(?:peninsula|island|city|country|state|province|borough|county|district|region|valley|mountain)\b", key):
         return "LOCATION", 0.80
-    if re.search(r"\b(?:company|corporation|incorporated|inc\.?|ltd\.?|university|association|committee|council|agency|league|club|records?|bank)\b", key):
+    # spaCy may label only the geographic component of a multi-token surface
+    # (``Mount Kenya`` -> ``Kenya/GPE``).  Prefer that grounded location signal
+    # over the later title-case fallback, which otherwise calls it a person.
+    answer_doc = gb.cached_nlp(answer)
+    entity_labels = {
+        _SPACY_ENDPOINT_TYPES.get(entity.label_, entity.label_)
+        for entity in answer_doc.ents
+    }
+    full_span_person = any(
+        canonical_text(entity.text) == canonical_text(answer)
+        and _SPACY_ENDPOINT_TYPES.get(entity.label_, entity.label_) == "PERSON"
+        for entity in answer_doc.ents
+    )
+    if not full_span_person and entity_labels & {"LOCATION", "FACILITY"}:
+        return "LOCATION", 0.82
+    if re.search(r"\b(?:company|corporation|incorporated|inc\.?|ltd\.?|university|association|committee|council|agency|league|club|records?|bank|network|streaming service)\b", key):
         return "ORGANIZATION", 0.80
     if re.search(r"\b(?:churches|army units|military units|council|decision[- ]making body)\b", key):
         return "ORGANIZATION", 0.82
@@ -1773,6 +3319,16 @@ def infer_answer_type(
 
     cue_type, cue_confidence = _question_answer_type_cue(question)
     rule_type, rule_confidence = _rule_based_answer_type(answer_text, evidence)
+    span_type_valid = True
+    span_rejection_reason = ""
+    if (
+        span_type not in GENERIC_ANSWER_TYPES
+        and cue_type
+        and cue_confidence >= 0.88
+        and not answer_type_compatible_with_question_cue(span_type, cue_type)
+    ):
+        span_type_valid = False
+        span_rejection_reason = "incompatible_with_question_answer_type_cue"
     matched_type_valid = True
     matched_rejection_reason = ""
     if matched_type not in GENERIC_ANSWER_TYPES:
@@ -1781,6 +3337,13 @@ def infer_answer_type(
         if rule_type in strong_literal_types and matched_type != rule_type:
             matched_type_valid = False
             matched_rejection_reason = "incompatible_with_answer_literal"
+        elif (
+            cue_type
+            and cue_confidence >= 0.88
+            and not answer_type_compatible_with_question_cue(matched_type, cue_type)
+        ):
+            matched_type_valid = False
+            matched_rejection_reason = "incompatible_with_question_answer_type_cue"
         elif (
             cue_type in location_types
             and cue_confidence >= 0.86
@@ -1796,12 +3359,12 @@ def infer_answer_type(
             matched_type_valid = False
             matched_rejection_reason = "incompatible_with_location_text"
         elif (
-            cue_type == "PERSON"
-            and rule_type == "PERSON"
-            and matched_type == "ORGANIZATION"
+            cue_type == "WORK_OF_ART"
+            and cue_confidence >= 0.84
+            and matched_type in {"PERSON", "ORGANIZATION", "LOCATION", "FACILITY"}
         ):
             matched_type_valid = False
-            matched_rejection_reason = "incompatible_with_person_cues"
+            matched_rejection_reason = "incompatible_with_work_question"
         elif (
             cue_type in {"ACTION", "PURPOSE"}
             and cue_confidence >= 0.88
@@ -1834,7 +3397,7 @@ def infer_answer_type(
             matched_type_valid = False
             matched_rejection_reason = "incompatible_with_religious_question"
 
-    if span_type not in GENERIC_ANSWER_TYPES:
+    if span_type not in GENERIC_ANSWER_TYPES and span_type_valid:
         final_type, source, confidence = span_type, "gold_answer_span_ner", 0.98
     elif matched_type not in GENERIC_ANSWER_TYPES and matched_type_valid:
         final_type, source, confidence = matched_type, "matched_graph_node", 0.92
@@ -1856,6 +3419,8 @@ def infer_answer_type(
         "final_answer_type": final_type,
         "answer_type_source": source,
         "answer_type_confidence": round(float(confidence), 4),
+        "answer_span_type_valid": span_type_valid,
+        "answer_span_type_rejection_reason": span_rejection_reason,
         "matched_node_type_valid": matched_type_valid,
         "matched_node_type_rejection_reason": matched_rejection_reason,
     }
@@ -1913,6 +3478,869 @@ def _sentence_for_span(context_text, answer, answer_start=None):
         return "", ""
     _, _, sentence = _context_sentence_span(context_text, start, end)
     return normalize_space(sentence), surface
+
+
+_SPACY_ENDPOINT_TYPES = {
+    "PERSON": "PERSON",
+    "ORG": "ORGANIZATION",
+    "GPE": "LOCATION",
+    "LOC": "LOCATION",
+    "FAC": "FACILITY",
+    "EVENT": "EVENT",
+    "WORK_OF_ART": "WORK_OF_ART",
+    "PRODUCT": "PRODUCT",
+    "NORP": "NORP",
+    "DATE": "DATE_TIME",
+    "TIME": "DATE_TIME",
+    "CARDINAL": "NUMBER",
+    "ORDINAL": "NUMBER",
+    "MONEY": "NUMBER",
+    "PERCENT": "NUMBER",
+    "QUANTITY": "NUMBER",
+}
+_ANSWER_GROUNDED_ARGUMENT_DEPS = {
+    "nsubj",
+    "nsubjpass",
+    "csubj",
+    "dobj",
+    "obj",
+    "attr",
+    "oprd",
+    "dative",
+    "acomp",
+    "pobj",
+    "obl",
+    "npadvmod",
+}
+_ANSWER_GROUNDED_PRONOUNS = {
+    "he", "him", "his", "she", "her", "hers", "it", "its", "they", "them",
+    "their", "theirs", "this", "that", "these", "those", "which", "who", "whom",
+}
+
+
+def _answer_grounded_span_type(span, schema_types):
+    labels = [
+        _SPACY_ENDPOINT_TYPES.get(token.ent_type_, "")
+        for token in span
+        if token.ent_type_
+    ]
+    labels = [label for label in labels if label]
+    strong_literal_labels = [
+        label
+        for label in labels
+        if label in {"DATE_TIME", "NUMBER"}
+    ]
+    if strong_literal_labels:
+        return Counter(strong_literal_labels).most_common(1)[0][0]
+    normalized_schema = [
+        normalize_answer_type(value)
+        for value in schema_types or []
+        if normalize_answer_type(value)
+    ]
+    if len(set(normalized_schema)) == 1:
+        return normalized_schema[0]
+    if labels:
+        return Counter(labels).most_common(1)[0][0]
+    return "CONCEPT"
+
+
+def _answer_grounded_nominal_span(doc, token, max_tokens=12):
+    from .candidate_generation import _compact_nominal_span
+
+    span = _compact_nominal_span(doc, token, max_tokens=max_tokens)
+    appositive_ends = [
+        child.right_edge.i + 1
+        for child in span.root.children
+        if child.dep_ == "appos"
+        and child.i >= span.end
+        and all(
+            item.pos_ == "PROPN" or item.is_punct
+            for item in child.subtree
+        )
+    ]
+    if appositive_ends:
+        expanded_end = max(appositive_ends)
+        if expanded_end - span.start <= max_tokens:
+            span = doc[span.start:expanded_end]
+    lexical = [item for item in span if not item.is_punct and not item.is_space]
+    if not lexical or len(lexical) > max_tokens:
+        return None
+    if not any(item.pos_ in {"NOUN", "PROPN", "NUM", "ADJ"} for item in lexical):
+        return None
+    return span
+
+
+def _answer_grounded_subject_token(verb):
+    current = verb
+    for _ in range(5):
+        subjects = [
+            child
+            for child in current.children
+            if child.dep_ in {"nsubj", "nsubjpass", "csubj"}
+        ]
+        if subjects:
+            return subjects[0]
+        if current.dep_ == "relcl" and current.head.i != current.i:
+            return current.head
+        if current.dep_ == "conj" and current.head.i != current.i:
+            current = current.head
+            continue
+        if current.head.i == current.i or current.head.pos_ not in {"VERB", "AUX"}:
+            break
+        current = current.head
+    return None
+
+
+def _answer_grounded_governing_frame(answer_tokens):
+    answer_ids = {token.i for token in answer_tokens}
+    root = next(
+        (token for token in answer_tokens if token.head.i not in answer_ids),
+        answer_tokens[-1],
+    )
+    current = root
+    preposition = None
+    governing_verb = None
+    while True:
+        if current.pos_ == "ADP":
+            preposition = current
+        if current.pos_ in {"VERB", "AUX"}:
+            governing_verb = current
+            break
+        if current.head.i == current.i:
+            break
+        current = current.head
+    if governing_verb is None and root.dep_ in {"nsubj", "nsubjpass", "csubj"}:
+        if root.head.pos_ in {"VERB", "AUX"}:
+            governing_verb = root.head
+    return root, governing_verb, preposition
+
+
+def _answer_grounded_object_candidates(verb, answer_ids):
+    candidates = []
+    for child in verb.children:
+        if child.i in answer_ids:
+            continue
+        if child.dep_ in {"dobj", "obj", "attr", "oprd", "dative", "acomp", "obl", "npadvmod"}:
+            candidates.append((child, None))
+            continue
+        if child.dep_ not in {"prep", "agent"}:
+            continue
+        for grandchild in child.children:
+            if grandchild.i not in answer_ids and grandchild.dep_ in {"pobj", "pcomp", "obj"}:
+                candidates.append((grandchild, child))
+    return candidates
+
+
+def _answer_grounded_evidence_addition(
+    *,
+    qa,
+    context_text,
+    sentence,
+    subject,
+    obj,
+    relation,
+    observed_relation,
+    subject_type,
+    object_type,
+    confidence,
+    source,
+    graph_projection,
+    relation_source,
+    dynamic_evidence_relation=False,
+    relation_quality="exact",
+    reason="",
+):
+    """Build a temporary evidence-only edge used to validate a seed QA.
+
+    This edge is never eligible for final SFT export. It lets preflight apply
+    the same evidence, direction, type and question-compatibility checks to a
+    candidate emitted by the raw extractor before expensive Kaggle extraction.
+    """
+    qa_id = qa_id_from_qa(qa, f"{context_text}\n{answer_text_from_qa(qa)}")
+    source_id = stable_id(f"{qa_id}\nanswer_grounded_subject\n{subject}", prefix="qa_node")
+    target_id = stable_id(f"{qa_id}\nanswer_grounded_object\n{obj}", prefix="qa_node")
+    edge_id = stable_id(
+        f"{qa_id}\nanswer_grounded_evidence\n{subject}\n{relation}\n{obj}\n{sentence}",
+        prefix="qa_ground",
+    )
+    canonical_fields = _canonical_relation_fields(relation)
+    if dynamic_evidence_relation:
+        canonical_fields = {
+            "canonical_relation": relation,
+            "relation_family": "evidence_frame",
+            "relation_inverse": None,
+            "relation_domain": [],
+            "relation_range": [],
+            "relation_question_types": [],
+            "relation_registered": False,
+            "mcq_enabled": True,
+        }
+    edge_confidence = max(0.84, float(confidence))
+    edge = {
+        "id": edge_id,
+        "source": source_id,
+        "target": target_id,
+        "key": relation,
+        "predicate": relation,
+        "observed_predicate": observed_relation,
+        "source_name": subject,
+        "subject": subject,
+        "subject_type": subject_type,
+        "object": obj,
+        "object_type": object_type,
+        "score": edge_confidence,
+        "confidence": edge_confidence,
+        "questionability_score": edge_confidence,
+        "sources": [source],
+        "evidence": [sentence],
+        "claim_id": edge_id,
+        "claim_status": "accepted",
+        "claim_reasons": [],
+        "edge_role": "fact_relation",
+        "graph_level": "answer_grounded_fact",
+        "graph_projection": graph_projection,
+        "supporting_path": [[subject, relation, obj]],
+        "supporting_edge_ids": [edge_id],
+        "supporting_evidence_sentences": [sentence],
+        "supporting_subgraph_strategy": "answer_grounded_dependency",
+        "repair_quality": relation_quality,
+        "relation_quality": relation_quality,
+        "relation_confidence": edge_confidence,
+        "relation_source": relation_source,
+        "relation_provenance": "evidence_only",
+        "dynamic_evidence_relation": bool(dynamic_evidence_relation),
+        "relation_grounding_verified": True,
+        "question_derived": False,
+        "oracle_generated": False,
+        "eligible_for_sft": True,
+        "sft_exclusion_reasons": [],
+        "qa_id": qa_id,
+        "graph_origin": "answer_grounded_evidence",
+        **canonical_fields,
+    }
+    nodes = [
+        {
+            "id": source_id,
+            "name": subject,
+            "canonical_name": canonical_text(subject),
+            "aliases": [],
+            "type": subject_type,
+            "node_kind": "entity",
+            "graph_level": "entity",
+            "sources": [source],
+            "evidence": [sentence],
+            "score": 1.0,
+            "qa_supervision_role": "answer_grounded_endpoint",
+            "qa_id": qa_id,
+            "graph_origin": "answer_grounded_evidence",
+        },
+        {
+            "id": target_id,
+            "name": obj,
+            "canonical_name": canonical_text(obj),
+            "aliases": [],
+            "type": object_type,
+            "node_kind": "entity",
+            "graph_level": "entity",
+            "sources": [source],
+            "evidence": [sentence],
+            "score": 1.0,
+            "qa_supervision_role": "answer_grounded_endpoint",
+            "qa_id": qa_id,
+            "graph_origin": "answer_grounded_evidence",
+        },
+    ]
+    return {"nodes": nodes, "edge": edge, "reason": reason}
+
+
+def _answer_grounded_edge_for_qa(
+    qa,
+    context_text,
+    diagnostics=None,
+    semantic_validate=True,
+):
+    """Build one high-precision edge from an answer span, never from its question."""
+    from . import graph_builder as gb
+    from .pipeline_config import contextual_relation_entry
+    from .semantic_validation import relation_evidence_support
+
+    def reject(reason, **details):
+        if diagnostics is not None:
+            diagnostics.append({
+                "qa_id": qa_id_from_qa(qa),
+                "answer": answer_text_from_qa(qa),
+                "reason": reason,
+                **details,
+            })
+        return None
+
+    answer = answer_text_from_qa(qa)
+    answer_start = answer_start_from_qa(qa)
+    sentence, surface = _sentence_for_span(context_text, answer, answer_start)
+    if not sentence or not surface:
+        return reject("answer_sentence_missing")
+
+    doc = gb.cached_nlp(sentence)
+    surface_match = re.search(re.escape(surface), sentence, flags=re.IGNORECASE)
+    if not surface_match:
+        surface_match = re.search(re.escape(answer), sentence, flags=re.IGNORECASE)
+    if not surface_match:
+        return reject("answer_surface_not_in_sentence")
+    answer_tokens = [
+        token
+        for token in doc
+        if token.idx < surface_match.end()
+        and token.idx + len(token.text) > surface_match.start()
+        and not token.is_punct
+        and not token.is_space
+    ]
+    if not answer_tokens:
+        return reject("answer_tokens_missing")
+
+    answer_root, verb, answer_prep = _answer_grounded_governing_frame(answer_tokens)
+    if verb is None:
+        return reject("governing_verb_missing")
+    if any(child.dep_ == "neg" for child in verb.children):
+        return reject("negated_relation")
+    if any(child.tag_ == "MD" for child in verb.children):
+        return reject("modal_relation")
+
+    answer_ids = {token.i for token in answer_tokens}
+    answer_is_subject = answer_root.dep_ in {"nsubj", "nsubjpass", "csubj"}
+    if answer_is_subject:
+        candidates = _answer_grounded_object_candidates(verb, answer_ids)
+        if len(candidates) != 1:
+            return reject(
+                "ambiguous_or_missing_counterpart",
+                counterpart_count=len(candidates),
+                verb=verb.text,
+            )
+        counterpart_token, relation_prep = candidates[0]
+        counterpart_span = _answer_grounded_nominal_span(doc, counterpart_token)
+        if counterpart_span is None:
+            return reject("counterpart_span_invalid", verb=verb.text)
+        subject_span = doc[answer_tokens[0].i:answer_tokens[-1].i + 1]
+        object_span = counterpart_span
+    else:
+        if answer_root.dep_ not in _ANSWER_GROUNDED_ARGUMENT_DEPS:
+            return reject(
+                "unsupported_answer_dependency",
+                answer_dependency=answer_root.dep_,
+                verb=verb.text,
+            )
+        subject_token = _answer_grounded_subject_token(verb)
+        if subject_token is None or subject_token.i in answer_ids:
+            return reject("relation_subject_missing", verb=verb.text)
+        subject_span = _answer_grounded_nominal_span(doc, subject_token)
+        if subject_span is None:
+            return reject("relation_subject_invalid", verb=verb.text)
+        object_span = doc[answer_tokens[0].i:answer_tokens[-1].i + 1]
+        relation_prep = answer_prep
+
+    subject = normalize_space(subject_span.text).strip(" .,:;!?\"'")
+    obj = normalize_space(object_span.text).strip(" .,:;!?\"'")
+    if not subject or not obj or canonical_text(subject) == canonical_text(obj):
+        return reject("invalid_or_identical_endpoints", subject=subject, object=obj)
+    if canonical_text(subject) in _ANSWER_GROUNDED_PRONOUNS:
+        return reject("pronoun_subject", subject=subject)
+    if canonical_text(obj) in _ANSWER_GROUNDED_PRONOUNS:
+        return reject("pronoun_object", object=obj)
+
+    raw_relation = verb.lemma_.casefold()
+    if relation_prep is not None:
+        raw_relation = normalize_space(
+            f"{raw_relation} {relation_prep.lemma_.casefold()}"
+        )
+    relation_entry = contextual_relation_entry(
+        raw_relation,
+        object_text=obj,
+        evidence=sentence,
+    )
+    normalized_relation = raw_relation
+    if relation_entry.get("open_relation"):
+        normalized_relation = gb.normalize_predicate(raw_relation, obj, sentence)
+        relation_entry = contextual_relation_entry(
+            normalized_relation,
+            object_text=obj,
+            evidence=sentence,
+        )
+    relation = normalize_space(relation_entry.get("canonical_id", ""))
+    relation_registered = bool(
+        relation
+        and relation != "open_relation"
+        and not relation_entry.get("open_relation")
+    )
+    if not relation_registered:
+        return reject(
+            "unregistered_relation",
+            observed_relation=raw_relation,
+            normalized_relation=normalized_relation,
+            subject=subject,
+            object=obj,
+        )
+    if not relation_entry.get("mcq_enabled"):
+        # A registry relation explicitly disabled for MCQ targets remains
+        # support-only.  The QA-aware diagnostic layer must never promote it.
+        return reject(
+            "relation_not_mcq_enabled",
+            observed_relation=raw_relation,
+            normalized_relation=normalized_relation,
+            subject=subject,
+            object=obj,
+        )
+
+    subject_type = _answer_grounded_span_type(
+        subject_span,
+        relation_entry.get("domain", []) if relation_registered else [],
+    )
+    object_type = _answer_grounded_span_type(
+        object_span,
+        relation_entry.get("range", []) if relation_registered else [],
+    )
+    reason = ""
+    support_score = 0.90
+    if semantic_validate:
+        supported, reason, support_score = relation_evidence_support({
+            "subject": subject,
+            "predicate": relation,
+            "object": obj,
+            "evidence": sentence,
+            "subject_type": subject_type,
+            "object_type": object_type,
+        })
+        if not supported:
+            return reject(
+                "semantic_relation_rejected",
+                semantic_reason=reason,
+                relation=relation,
+                subject=subject,
+                object=obj,
+            )
+    return _answer_grounded_evidence_addition(
+        qa=qa,
+        context_text=context_text,
+        sentence=sentence,
+        subject=subject,
+        obj=obj,
+        relation=relation,
+        observed_relation=raw_relation,
+        subject_type=subject_type,
+        object_type=object_type,
+        confidence=max(0.90, float(support_score)),
+        source="answer_grounded_dependency",
+        graph_projection="answer_span_dependency",
+        relation_source="answer_grounded_dependency",
+        reason=reason,
+    )
+
+
+_PREFLIGHT_RAW_FRAME_SOURCES = {
+    "spacy_single_pass",
+    "spacy_structural_modifier",
+    "spacy_copular_nationality",
+}
+
+
+def _raw_frame_preflight_addition_for_qa(qa, context_text):
+    """Match one answer span to a high-confidence frame from the raw extractor.
+
+    Preflight runs exactly the dependency-frame generators used by raw graph
+    extraction, but does not write their temporary edge to the graph. A frame
+    is eligible only when it contains the gold answer as an exact endpoint and
+    resolves to a registered target relation.
+    """
+    from . import graph_builder as gb
+    from .candidate_generation import (
+        generate_single_pass_dependency_frames,
+        generate_structural_modifier_frames,
+        generate_targeted_dependency_frames,
+    )
+    from .pipeline_config import contextual_relation_entry
+    from .semantic_validation import relation_evidence_support
+
+    answer = answer_text_from_qa(qa)
+    answer_start = answer_start_from_qa(qa)
+    question = question_text_from_qa(qa)
+    sentence, _ = _sentence_for_span(context_text, answer, answer_start)
+    if not sentence or not answer:
+        return None
+    doc = gb.cached_nlp(sentence)
+    frames = (
+        generate_single_pass_dependency_frames(doc, max_frames_per_sentence=12)
+        + generate_targeted_dependency_frames(doc)
+        + generate_structural_modifier_frames(doc)
+    )
+
+    def frame_span(frame, role):
+        offsets = (frame.get("features", {}) or {}).get(f"{role}_span")
+        if isinstance(offsets, (list, tuple)) and len(offsets) == 2:
+            try:
+                span = doc.char_span(
+                    int(offsets[0]),
+                    int(offsets[1]),
+                    alignment_mode="expand",
+                )
+            except (TypeError, ValueError):
+                span = None
+            if span is not None:
+                return span
+        phrase = normalize_space(frame.get(role, ""))
+        match = re.search(re.escape(phrase), sentence, flags=re.IGNORECASE)
+        if match:
+            return doc.char_span(match.start(), match.end(), alignment_mode="expand")
+        return None
+
+    candidates = {}
+    source_priority = {
+        "spacy_copular_nationality": 0.03,
+        "spacy_structural_modifier": 0.02,
+        "spacy_single_pass": 0.01,
+    }
+    for frame in frames:
+        source = normalize_space(frame.get("source", ""))
+        if source not in _PREFLIGHT_RAW_FRAME_SOURCES:
+            continue
+        features = frame.get("features", {}) or {}
+        if features.get("negated") or features.get("modal"):
+            continue
+        subject = normalize_space(frame.get("subject", "")).strip(" .,:;!?\"'")
+        obj = normalize_space(frame.get("object", "")).strip(" .,:;!?\"'")
+        if not subject or not obj or canonical_text(subject) == canonical_text(obj):
+            continue
+        subject_score = _score_text_match(answer, subject)
+        object_score = _score_text_match(answer, obj)
+        if max(subject_score, object_score) < 0.95 or min(subject_score, object_score) >= 0.95:
+            continue
+        answer_is_subject = subject_score > object_score
+        answer_endpoint = subject if answer_is_subject else obj
+        anchor = obj if answer_is_subject else subject
+        if _answer_token_coverage(answer, answer_endpoint) < 1.0 or _is_generic_anchor(anchor):
+            continue
+
+        raw_relation = normalize_space(frame.get("predicate", ""))
+        relation_entry = contextual_relation_entry(
+            raw_relation,
+            object_text=obj,
+            evidence=sentence,
+        )
+        normalized_relation = raw_relation
+        if relation_entry.get("open_relation"):
+            normalized_relation = gb.normalize_predicate(raw_relation, obj, sentence)
+            relation_entry = contextual_relation_entry(
+                normalized_relation,
+                object_text=obj,
+                evidence=sentence,
+            )
+        relation = normalize_space(relation_entry.get("canonical_id", ""))
+        dynamic_evidence_relation = False
+        if (
+            not relation
+            or relation == "open_relation"
+            or relation_entry.get("open_relation")
+        ):
+            relation = _normalize_open_relation_phrase(normalized_relation)
+            if (
+                source not in RAW_EVIDENCE_FRAME_SOURCES
+                or not _valid_open_relation(relation)
+            ):
+                continue
+            dynamic_evidence_relation = True
+        elif not relation_entry.get("mcq_enabled"):
+            continue
+        relation_direction = "answer_is_subject" if answer_is_subject else "answer_is_object"
+        if not relation_compatible_with_question(
+            relation,
+            question,
+            relation_direction=relation_direction,
+            observed_predicate=normalized_relation,
+            dynamic_evidence_relation=dynamic_evidence_relation,
+        ):
+            continue
+
+        subject_span = frame_span(frame, "subject")
+        object_span = frame_span(frame, "object")
+        if subject_span is None or object_span is None:
+            continue
+        subject_type = _answer_grounded_span_type(
+            subject_span,
+            relation_entry.get("domain", []),
+        )
+        object_type = _answer_grounded_span_type(
+            object_span,
+            relation_entry.get("range", []),
+        )
+        support_score = float(frame.get("confidence", 0.0) or 0.0)
+        if dynamic_evidence_relation:
+            supported, _, support_score = relation_evidence_support(
+                {
+                    "subject": subject,
+                    "subject_type": subject_type,
+                    "predicate": relation,
+                    "object": obj,
+                    "object_type": object_type,
+                    "evidence": sentence,
+                }
+            )
+            if not supported or float(support_score) < 0.65:
+                continue
+        score = (
+            float(frame.get("confidence", 0.0) or 0.0)
+            + source_priority.get(source, 0.0)
+            + 0.15 * token_f1(question, f"{subject} {relation} {obj}")
+        )
+        key = (canonical_text(subject), relation, canonical_text(obj))
+        candidate = {
+            "score": score,
+            "subject": subject,
+            "object": obj,
+            "relation": relation,
+            "observed_relation": normalized_relation,
+            "subject_type": subject_type,
+            "object_type": object_type,
+            "confidence": max(float(frame.get("confidence", 0.0) or 0.0), float(support_score)),
+            "source": source,
+            "dynamic_evidence_relation": dynamic_evidence_relation,
+        }
+        previous = candidates.get(key)
+        if previous is None or candidate["score"] > previous["score"]:
+            candidates[key] = candidate
+
+    ranked = sorted(candidates.values(), key=lambda candidate: candidate["score"], reverse=True)
+    if not ranked:
+        return None
+    if len(ranked) > 1 and ranked[0]["score"] - ranked[1]["score"] < 0.03:
+        return None
+    selected = ranked[0]
+    return _answer_grounded_evidence_addition(
+        qa=qa,
+        context_text=context_text,
+        sentence=sentence,
+        subject=selected["subject"],
+        obj=selected["object"],
+        relation=selected["relation"],
+        observed_relation=selected["observed_relation"],
+        subject_type=selected["subject_type"],
+        object_type=selected["object_type"],
+        confidence=max(0.84, selected["confidence"]),
+        source=selected["source"],
+        graph_projection="raw_frame_preflight",
+        relation_source="raw_evidence_frame_projection",
+        dynamic_evidence_relation=selected["dynamic_evidence_relation"],
+        relation_quality=("semantic" if selected["dynamic_evidence_relation"] else "exact"),
+    )
+
+
+def make_answer_grounded_graph_payload(raw_graph, qas, context_text=""):
+    """Add question-independent answer-span edges before QA/graph alignment."""
+    raw_graph = raw_graph or {}
+    graph = {
+        **raw_graph,
+        "schema": dict(raw_graph.get("schema", {}) or {}),
+        "nodes": [dict(node) for node in raw_graph.get("nodes", [])],
+        "edges": [dict(edge) for edge in raw_graph.get("edges", [])],
+    }
+    graph["schema"]["answer_grounding_layer"] = (
+        "gold_answer_span_dependency_without_question_text"
+    )
+    edge_ids = {_edge_id(edge, index) for index, edge in enumerate(graph["edges"])}
+    node_ids = {node.get("id") for node in graph["nodes"]}
+    additions = []
+    rejections = []
+    for qa in qas or []:
+        addition = _answer_grounded_edge_for_qa(
+            qa,
+            context_text,
+            diagnostics=rejections,
+        )
+        if not addition:
+            continue
+        for node in addition["nodes"]:
+            if node["id"] not in node_ids:
+                graph["nodes"].append(node)
+                node_ids.add(node["id"])
+        edge = addition["edge"]
+        if edge["id"] not in edge_ids:
+            graph["edges"].append(edge)
+            edge_ids.add(edge["id"])
+            additions.append({
+                "qa_id": edge["qa_id"],
+                "edge_id": edge["id"],
+                "relation": edge["predicate"],
+                "evidence_only": True,
+                "question_derived": False,
+            })
+    graph["answer_grounded_additions"] = additions
+    graph["answer_grounded_rejections"] = rejections
+    graph["answer_grounded_rejection_counts"] = dict(sorted(Counter(
+        item.get("reason", "unknown")
+        for item in rejections
+    ).items()))
+    graph["answer_grounded_edge_count"] = len(additions)
+    graph["pre_answer_grounding_node_count"] = len(raw_graph.get("nodes", []))
+    graph["pre_answer_grounding_edge_count"] = len(raw_graph.get("edges", []))
+    return graph
+
+
+def answer_grounded_input_quality(qa, context_text=""):
+    """Preflight whether a QA has a closed, evidence-only relation frame."""
+    context_text = str(
+        context_text
+        or _item_get(qa, "context", "")
+        or _item_get(qa, "text", "")
+    )
+    diagnostics = []
+    addition = _answer_grounded_edge_for_qa(
+        qa,
+        context_text,
+        diagnostics=diagnostics,
+        semantic_validate=False,
+    )
+    if not addition:
+        # The direct answer dependency is intentionally narrow. Fall back only
+        # to the same high-confidence frames emitted by raw extraction, so this
+        # improves seed recall without injecting a QA-only extraction path.
+        addition = _raw_frame_preflight_addition_for_qa(qa, context_text)
+    if not addition:
+        reason = (
+            diagnostics[0].get("reason", "answer_grounding_failed")
+            if diagnostics
+            else "answer_grounding_failed"
+        )
+        return {
+            "valid": False,
+            "reasons": [reason],
+            "relation": "",
+            "relation_direction": "",
+            "method": "answer_span_dependency_without_question_text",
+        }
+
+    edge = addition["edge"]
+    answer = answer_text_from_qa(qa)
+    source_score = _score_text_match(answer, edge.get("subject", ""))
+    target_score = _score_text_match(answer, edge.get("object", ""))
+    answer_is_subject = source_score > target_score
+    if max(source_score, target_score) < 0.95:
+        return {
+            "valid": False,
+            "reasons": ["answer_endpoint_mismatch"],
+            "relation": edge.get("predicate", ""),
+            "relation_direction": "",
+            "method": "answer_span_dependency_without_question_text",
+        }
+    nodes_by_id = {
+        node.get("id"): node
+        for node in addition["nodes"]
+        if node.get("id")
+    }
+    if answer_is_subject:
+        answer_node_id = edge["source"]
+        answer_node_name = edge["subject"]
+        answer_type = edge.get("subject_type", "CONCEPT")
+        anchor_node_id = edge["target"]
+        anchor_text = edge["object"]
+        anchor_type = edge.get("object_type", "CONCEPT")
+        relation_direction = "answer_is_subject"
+    else:
+        answer_node_id = edge["target"]
+        answer_node_name = edge["object"]
+        answer_type = edge.get("object_type", "CONCEPT")
+        anchor_node_id = edge["source"]
+        anchor_text = edge["subject"]
+        anchor_type = edge.get("subject_type", "CONCEPT")
+        relation_direction = "answer_is_object"
+    answer_span = _evidence_answer_span(
+        edge,
+        answer,
+        answer_start_from_qa(qa),
+        context_text,
+    )
+    alignment = {
+        "id": edge["qa_id"],
+        "context_id": stable_id(context_text, prefix="context"),
+        **_qa_dataset_metadata(qa),
+        "context_title": normalize_space(_item_get(qa, "title", "")),
+        "question": question_text_from_qa(qa),
+        "target_question": question_text_from_qa(qa),
+        "answer": answer,
+        "answer_start": answer_start_from_qa(qa),
+        "answer_node_id": answer_node_id,
+        "answer_node_name": answer_node_name,
+        "answer_type": normalize_answer_type(answer_type),
+        "raw_answer_type": normalize_answer_type(answer_type),
+        "matched_node_type": normalize_answer_type(answer_type),
+        "final_answer_type": normalize_answer_type(answer_type),
+        "answer_type_source": "answer_grounded_relation_schema",
+        "answer_type_confidence": 0.95,
+        "matched_node_type_valid": True,
+        "matched_node_type_rejection_reason": "",
+        "answer_aliases": list((nodes_by_id.get(answer_node_id) or {}).get("aliases", []) or []),
+        "anchor_node_id": anchor_node_id,
+        "anchor_text": anchor_text,
+        "anchor_type": normalize_answer_type(anchor_type),
+        "raw_anchor_text": anchor_text,
+        "target_relation": edge["predicate"],
+        "observed_target_relation": edge.get("observed_predicate", edge["predicate"]),
+        "relation_quality": "exact",
+        "repair_quality": "exact",
+        "relation_confidence": edge.get("relation_confidence", 0.9),
+        "relation_specificity": relation_specificity(edge["predicate"])[1],
+        "relation_specificity_score": relation_specificity(edge["predicate"])[0],
+        "relation_source": edge["relation_source"],
+        "relation_provenance": edge["relation_provenance"],
+        "canonical_relation": edge.get("canonical_relation", edge["predicate"]),
+        "relation_direction": relation_direction,
+        "supporting_edge_ids": [edge["id"]],
+        "supporting_path": [[edge["subject"], edge["predicate"], edge["object"]]],
+        "supporting_evidence_sentences": [edge["evidence"][0]],
+        "supporting_subgraph_strategy": "answer_grounded_dependency",
+        "evidence_sentence": edge["evidence"][0],
+        "evidence_answer_span": answer_span,
+        "evidence_contains_answer_span": bool(answer_span.get("valid")),
+        "alignment_score": 1.0,
+        "graph_origin": "answer_grounded_evidence",
+        "status": "aligned",
+        "failure_reasons": [],
+    }
+    reasons = []
+    if alignment.get("status") != "aligned":
+        reasons.append("answer_grounded_alignment_not_clean")
+        reasons.extend(alignment.get("failure_reasons", []) or [])
+    else:
+        from .question_training_data import (
+            is_specific_anchor,
+            relation_provenance_gate_reasons,
+            strict_sft_gate_reasons,
+        )
+        from .difficulty_labeling import label_alignment_difficulty
+        from .question_plan import infer_planned_question_type_info
+
+        alignment["raw_status"] = alignment.get("status", "")
+        _, _, difficulty_features = label_alignment_difficulty(alignment)
+        alignment["difficulty_features"] = difficulty_features
+        if not is_specific_anchor(alignment):
+            reasons.append("generic_anchor")
+        reasons.extend(strict_sft_gate_reasons(
+            alignment,
+            generator_input={},
+            export_policy="strict",
+            require_raw_graph_origin=False,
+        ))
+        reasons.extend(relation_provenance_gate_reasons(alignment))
+        question_type = infer_planned_question_type_info(
+            alignment.get("target_relation", ""),
+            alignment.get("answer_type", ""),
+            relation_direction=alignment.get("relation_direction", ""),
+            gold_question=alignment.get("target_question", alignment.get("question", "")),
+        ).get("question_type", "")
+        if question_type == "BINARY_CHOICE":
+            reasons.append("binary_choice_requires_separate_task")
+    return {
+        "valid": not reasons,
+        "reasons": list(dict.fromkeys(reasons)),
+        "relation": alignment.get("target_relation", edge.get("predicate", "")),
+        "relation_direction": alignment.get("relation_direction", ""),
+        "method": "answer_span_dependency_without_question_text",
+    }
 
 
 def _question_evidence_link_hint(question):
@@ -2018,8 +4446,10 @@ QUESTION_DERIVED_RELATION_SOURCES = {
     "question_family_fallback",
 }
 EVIDENCE_DERIVED_RELATION_SOURCES = {
+    "answer_grounded_dependency",
     "dynamic_evidence_dependency",
     "dynamic_evidence_nominal_head",
+    "raw_evidence_frame_projection",
 }
 # Relations read straight off an extractor edge -- the safest provenance, since
 # nothing about the gold question participated in producing them.
@@ -3321,6 +5751,7 @@ def align_qa_to_graph(qa, result_or_graph, context_id=""):
     source_answer = answer_text_from_qa(qa)
     answer_start = answer_start_from_qa(qa)
     dataset_metadata = _qa_dataset_metadata(qa, result_or_graph)
+    context_title = normalize_space(result_or_graph.get("title", ""))
     answer, answer_normalization_reasons = _normalized_answer_for_question(
         source_answer,
         question,
@@ -3360,13 +5791,57 @@ def align_qa_to_graph(qa, result_or_graph, context_id=""):
         if previous is None or candidate["score"] > previous["score"]:
             candidates_by_path[candidate_key] = candidate
     edge_matches = _deduplicate_alignment_candidates(candidates_by_path.values(), answer)
+    if not edge_matches and _is_hotpotqa_alignment(dataset_metadata):
+        compositional_candidates = {}
+        for index, edge in enumerate(edges):
+            candidate = _edge_candidate_for_answer(
+                edge,
+                answer,
+                question,
+                answer_start,
+                context_text,
+                node_matches,
+                nodes_by_id,
+                index,
+                qa_id=qa_id,
+                allow_compositional_fallback=True,
+            )
+            if not candidate:
+                continue
+            edge_id = candidate.get("edge_id", f"edge_{index}")
+            previous = compositional_candidates.get(edge_id)
+            if previous is None or candidate["score"] > previous["score"]:
+                compositional_candidates[edge_id] = candidate
+        edge_matches = _deduplicate_alignment_candidates(
+            compositional_candidates.values(),
+            answer,
+        )
     if not edge_matches:
         failure_reasons.append("supporting_path_missing")
     else:
         top_edge_score = edge_matches[0]["score"]
         if top_edge_score < MIN_CREDIBLE_SUPPORTING_PATH_SCORE:
             failure_reasons.append("low_confidence_supporting_path")
-        if len([match for match in edge_matches if top_edge_score - match["score"] < 0.08]) > 1:
+        near_matches = [
+            match for match in edge_matches
+            if top_edge_score - match["score"] < 0.08
+        ]
+        substantive_matches = [
+            match for match in near_matches
+            if _relation_key(match.get("target_relation", ""))
+            not in {"alias_of", "apposition"}
+        ]
+        if substantive_matches:
+            near_matches = substantive_matches
+        ambiguity_signatures = {
+            (
+                canonical_text(match.get("answer_node_name", "")),
+                _relation_key(match.get("target_relation", "")),
+                canonical_text(match.get("evidence_sentence", "")),
+            )
+            for match in near_matches
+        }
+        if len(ambiguity_signatures) > 1:
             failure_reasons.append("ambiguous_supporting_path")
 
     best_edge = edge_matches[0] if edge_matches else {}
@@ -3487,19 +5962,85 @@ def align_qa_to_graph(qa, result_or_graph, context_id=""):
         dataset_metadata=dataset_metadata,
         qa_id=qa_id,
     )
+    compositional_fallback = bool(best_edge.get("compositional_fallback"))
+    verified_hotpot_composition = bool(
+        _is_hotpotqa_alignment(dataset_metadata)
+        and len(supporting_subgraph.get("supporting_path", []) or []) >= 2
+    )
+    if compositional_fallback or verified_hotpot_composition:
+        if _apply_compositional_path(
+            best_edge,
+            supporting_subgraph,
+            answer,
+            nodes_by_id,
+            answer_start=answer_start,
+            context_text=context_text,
+        ):
+            root_candidate = {
+                "node_id": best_edge.get("anchor_node_id", ""),
+                "text": best_edge.get("anchor_text", ""),
+                "raw_text": best_edge.get("anchor_text", ""),
+                "node_type": best_edge.get("anchor_type", "CONCEPT"),
+                "path_score": best_edge.get("score", 0.0),
+                "target_relation": "composed_path",
+                "selected": True,
+            }
+            anchor_candidates = [root_candidate] + [
+                candidate
+                for candidate in anchor_candidates
+                if candidate.get("node_id") != root_candidate["node_id"]
+            ]
+        elif compositional_fallback:
+            failure_reasons.append("compositional_path_missing")
+            status = "partial"
+    if best_edge and supporting_subgraph.get("supporting_subgraph_connected") is False:
+        failure_reasons.append("supporting_subgraph_disconnected")
+    if best_edge and supporting_subgraph.get("supporting_evidence_complete") is False:
+        failure_reasons.append("supporting_evidence_incomplete")
+    if (
+        best_edge
+        and _is_hotpotqa_alignment(dataset_metadata)
+        and supporting_subgraph.get("supporting_title_coverage_complete") is False
+    ):
+        failure_reasons.append("supporting_title_coverage_incomplete")
+    provenance_expected = bool(
+        (graph.get("schema", {}) or {}).get("evidence_provenance")
+    )
+    if (
+        best_edge
+        and provenance_expected
+        and not supporting_subgraph.get("supporting_provenance_complete")
+    ):
+        failure_reasons.append("supporting_provenance_incomplete")
+    if status == "aligned" and any(
+        reason in {
+            "supporting_subgraph_disconnected",
+            "supporting_evidence_incomplete",
+            "supporting_title_coverage_incomplete",
+            "supporting_provenance_incomplete",
+        }
+        for reason in failure_reasons
+    ):
+        status = "aligned_with_warnings"
     evidence_span = best_edge.get("evidence_answer_span", {}) or {}
     has_gold_evidence_span = evidence_span.get("method") in {
         "gold_context_span",
         "gold_context_sentence",
     }
-    evidence_answer_start = evidence_span.get("local_answer_start") if has_gold_evidence_span else None
-    evidence_answer_end = evidence_span.get("local_answer_end") if has_gold_evidence_span else None
+    has_valid_local_span = bool(
+        evidence_span.get("valid")
+        and evidence_span.get("local_answer_start") is not None
+        and evidence_span.get("local_answer_end") is not None
+    )
+    evidence_answer_start = evidence_span.get("local_answer_start") if has_valid_local_span else None
+    evidence_answer_end = evidence_span.get("local_answer_end") if has_valid_local_span else None
     evidence_start = evidence_span.get("evidence_context_start") if has_gold_evidence_span else None
 
     return {
         "id": qa_id,
         "context_id": context_id,
         **dataset_metadata,
+        "context_title": context_title,
         "question": question,
         "target_question": question,
         "answer": answer,
@@ -3511,13 +6052,21 @@ def align_qa_to_graph(qa, result_or_graph, context_id=""):
         "answer_type": answer_type,
         "answer_span_ner": answer_span_ner,
         **answer_type_metadata,
-        "answer_aliases": best_edge.get("answer_aliases", []),
+        "answer_aliases": list(dict.fromkeys([
+            *best_edge.get("answer_aliases", []),
+            *supporting_subgraph.get("supporting_answer_variants", []),
+        ])),
         "answer_matches": node_matches[:5],
         "anchor_node_id": best_edge.get("anchor_node_id", ""),
         "anchor_text": best_edge.get("anchor_text", ""),
+        "anchor_type": best_edge.get("anchor_type", "CONCEPT"),
         "raw_anchor_text": best_edge.get("raw_anchor_text", ""),
         "anchor_candidates": anchor_candidates,
         "target_relation": best_edge.get("target_relation", ""),
+        "observed_target_relation": best_edge.get(
+            "observed_predicate",
+            best_edge.get("target_relation", ""),
+        ),
         "relation_quality": best_edge.get("relation_quality", ""),
         "repair_quality": (best_edge.get("edge", {}) or {}).get("repair_quality", ""),
         "relation_confidence": best_edge.get("relation_confidence", 0.0),
@@ -3525,7 +6074,10 @@ def align_qa_to_graph(qa, result_or_graph, context_id=""):
         "relation_specificity_score": best_edge.get("relation_specificity_score", 0.0),
         "relation_source": best_edge.get("relation_source", ""),
         "relation_provenance": best_edge.get("relation_provenance", ""),
+        "dynamic_evidence_relation": bool(best_edge.get("dynamic_evidence_relation")),
         "canonical_relation": best_edge.get("canonical_relation", ""),
+        "compositional_query": bool(best_edge.get("compositional_query")),
+        "reasoning_relations": best_edge.get("reasoning_relations", []),
         "relation_direction": best_edge.get("relation_direction", ""),
         "supporting_edge_ids": supporting_subgraph.get("supporting_edge_ids", []),
         "supporting_path": supporting_subgraph.get("supporting_path", []),
@@ -3533,12 +6085,29 @@ def align_qa_to_graph(qa, result_or_graph, context_id=""):
         "supporting_evidence_sentences": supporting_subgraph.get("supporting_evidence_sentences", []),
         "supporting_subgraph_candidates": supporting_subgraph.get("supporting_subgraph_candidates", []),
         "supporting_subgraph_strategy": supporting_subgraph.get("supporting_subgraph_strategy", ""),
+        "supporting_subgraph_connected": supporting_subgraph.get("supporting_subgraph_connected", False),
+        "supporting_evidence_complete": supporting_subgraph.get("supporting_evidence_complete", False),
+        "covered_supporting_titles": supporting_subgraph.get("covered_supporting_titles", []),
+        "missing_supporting_titles": supporting_subgraph.get("missing_supporting_titles", []),
+        "supporting_title_coverage_complete": supporting_subgraph.get(
+            "supporting_title_coverage_complete",
+            True,
+        ),
+        "supporting_evidence_ids": supporting_subgraph.get("supporting_evidence_ids", []),
+        "supporting_document_ids": supporting_subgraph.get("supporting_document_ids", []),
+        "supporting_document_titles": supporting_subgraph.get("supporting_document_titles", []),
+        "supporting_evidence_records": supporting_subgraph.get("supporting_evidence_records", []),
+        "supporting_document_count": supporting_subgraph.get("supporting_document_count", 0),
+        "supporting_provenance_complete": supporting_subgraph.get(
+            "supporting_provenance_complete",
+            False,
+        ),
         "evidence_sentence": best_edge.get("evidence_sentence", ""),
         "evidence_answer_span": evidence_span,
         "evidence_answer_start": evidence_answer_start,
         "evidence_answer_end": evidence_answer_end,
         "evidence_start": evidence_start,
-        "evidence_contains_answer_span": has_gold_evidence_span,
+        "evidence_contains_answer_span": has_valid_local_span,
         "evidence_span_method": evidence_span.get("method", "not_found"),
         "path_score_components": best_edge.get("path_score_components", {}),
         "question_family": infer_question_family(question),
@@ -3689,6 +6258,7 @@ def _converged_edge_for_alignment(alignment, nodes, context_text):
         relation = normalize_space(first_path[1])
     if not relation:
         return None
+    observed_relation = normalize_space(alignment.get("observed_target_relation", "")) or relation
 
     evidence = normalize_space(alignment.get("evidence_sentence", ""))
     if not evidence:
@@ -3720,17 +6290,29 @@ def _converged_edge_for_alignment(alignment, nodes, context_text):
         prefix="qa_node",
     )
     answer_type = normalize_answer_type(alignment.get("answer_type", "")) or "CONCEPT"
+    anchor_type = normalize_answer_type(alignment.get("anchor_type", "")) or "CONCEPT"
     relation_quality = _convergence_relation_quality(alignment, relation)
     relation_info = None
-    if relation_quality not in {"exact", "semantic"}:
+    from .pipeline_config import canonical_relation
+
+    canonical_info = canonical_relation(relation)
+    relation_is_registered = bool(canonical_info.get("mcq_enabled"))
+    if relation_quality not in {"exact", "semantic"} or not relation_is_registered:
         relation_info = _infer_oracle_relation_info(
             alignment.get("question", ""),
             evidence,
             answer,
         )
-        if relation_info.get("repair_quality") in {"exact", "semantic"}:
+        if (
+            relation_info.get("repair_quality") in {"exact", "semantic"}
+            and canonical_relation(relation_info.get("relation", "")).get("mcq_enabled")
+        ):
             relation = relation_info["relation"]
             relation_quality = relation_info["repair_quality"]
+            canonical_info = canonical_relation(relation)
+            relation_is_registered = bool(canonical_info.get("mcq_enabled"))
+    if relation_is_registered:
+        relation = canonical_info.get("canonical_relation", relation)
     relation_score, relation_specificity_label = relation_specificity(relation)
     relation_confidence = _safe_unit_float(
         alignment.get("relation_confidence", alignment.get("repair_confidence", 0.0)),
@@ -3751,22 +6333,42 @@ def _converged_edge_for_alignment(alignment, nodes, context_text):
     ) or relation_specificity_label
     if relation_info and relation_info.get("repair_quality") in {"exact", "semantic"}:
         relation_specificity_value = relation_info.get("relation_specificity", relation_specificity_value)
+    answer_is_subject = (
+        normalize_space(alignment.get("relation_direction", "")).casefold()
+        == "answer_is_subject"
+    )
+    if answer_is_subject:
+        edge_source_id = answer_node_id
+        edge_target_id = anchor_node_id
+        edge_subject = answer_node_name
+        edge_object = anchor_text
+        edge_subject_type = answer_type
+        edge_object_type = anchor_type
+    else:
+        edge_source_id = anchor_node_id
+        edge_target_id = answer_node_id
+        edge_subject = anchor_text
+        edge_object = answer
+        edge_subject_type = anchor_type
+        edge_object_type = answer_type
     edge_id = stable_id(
-        f"{qa_id}\nqa_converged_subgraph\n{anchor_node_id}\n{relation}\n{answer_node_id}",
+        f"{qa_id}\nqa_converged_subgraph\n{edge_source_id}\n{relation}\n{edge_target_id}",
         prefix="qa_conv",
     )
     if not supporting_edge_ids:
         supporting_edge_ids = [edge_id]
     edge = {
         "id": edge_id,
-        "source": anchor_node_id,
-        "target": answer_node_id,
+        "source": edge_source_id,
+        "target": edge_target_id,
         "key": relation,
         "predicate": relation,
-        "source_name": anchor_text,
-        "subject": anchor_text,
-        "object": answer,
-        "object_type": answer_type,
+        "observed_predicate": observed_relation,
+        "source_name": edge_subject,
+        "subject": edge_subject,
+        "subject_type": edge_subject_type,
+        "object": edge_object,
+        "object_type": edge_object_type,
         "raw_answer_type": alignment.get("raw_answer_type", answer_type),
         "matched_node_type": alignment.get("matched_node_type", answer_type),
         "final_answer_type": answer_type,
@@ -3785,7 +6387,7 @@ def _converged_edge_for_alignment(alignment, nodes, context_text):
         "edge_role": "fact_relation",
         "graph_level": "qa_converged_fact",
         "graph_projection": "direct_with_supporting_subgraph",
-        "supporting_path": supporting_path or [[anchor_text, relation, answer]],
+        "supporting_path": supporting_path or [[edge_subject, relation, edge_object]],
         "supporting_edge_ids": supporting_edge_ids,
         "supporting_evidence_sentences": supporting_evidence_sentences,
         "supporting_subgraph_strategy": alignment.get("supporting_subgraph_strategy", ""),
@@ -3813,7 +6415,7 @@ def _converged_edge_for_alignment(alignment, nodes, context_text):
         "graph_origin": "qa_converged_subgraph",
         "converged_from_graph_origin": alignment.get("graph_origin", ""),
         "converged_from_edge_ids": supporting_edge_ids,
-        "convergence_policy": "selected_output_subgraph_projection",
+        "convergence_policy": "selected_output_subgraph_direction_preserving_projection",
     }
     evidence_span = alignment.get("evidence_answer_span", {}) or {}
     if not evidence_span.get("valid"):
@@ -3839,7 +6441,7 @@ def _converged_edge_for_alignment(alignment, nodes, context_text):
             _converged_node(
                 anchor_node_id,
                 anchor_text,
-                "CONCEPT",
+                anchor_type,
                 evidence,
                 role="anchor",
                 qa_id=qa_id,
@@ -3894,4 +6496,3 @@ def make_converged_graph_payload(graph, alignments, context_text=""):
     converged_graph["converged_edge_count"] = len(converged_graph["edges"])
     converged_graph["qa_convergence_edge_count"] = len(repairs)
     return converged_graph
-
