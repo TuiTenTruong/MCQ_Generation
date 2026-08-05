@@ -536,7 +536,11 @@ def _clip_agent_phrase(text):
     text = re.split(
         r"(?:['’]s|['’])\s+(?:proximity|location|relationship|role)\b|"
         r"\s+(?:because|while|when|where|which|who|that)\b|"
-        r"\s+(?:for|between|during)\b",
+        r"\s+(?:for|between|during)\b|"
+        # Attribution frames often continue with a year ("created by Ada in
+        # 1843").  That date is not part of the agent endpoint and used to
+        # make an otherwise exact graph edge fail the support check.
+        r"\s+(?:in|on)\s+(?:(?:1[5-9]|20)\d{2}|\d{1,2}(?:st|nd|rd|th)?\b)",
         text,
         maxsplit=1,
         flags=re.IGNORECASE,

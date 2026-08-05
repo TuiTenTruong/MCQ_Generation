@@ -170,7 +170,10 @@ def load_generation_records(run_dir: Path, eval_jsonl: Path | None) -> tuple[lis
 
     summary_path = run_dir / "trainmcq_modal_run_summary.json"
     if summary_path.is_file():
-        summary = json.loads(summary_path.read_text(encoding="utf-8"))
+        raw_summary = summary_path.read_text(encoding="utf-8").strip()
+        if not raw_summary:
+            return [], ""
+        summary = json.loads(raw_summary)
         previews = summary.get("previews", [])
         rows = [
             {
@@ -267,6 +270,15 @@ def load_loss_points(run_dir: Path) -> list[dict[str, Any]]:
     return points
 
 
+def resolve_run_dir(run_dir: Path) -> Path:
+    if (run_dir / "trainer_state.json").is_file() or (run_dir / "generation_eval_trained_after_sft.jsonl").is_file():
+        return run_dir
+    nested = run_dir / run_dir.name
+    if (nested / "trainer_state.json").is_file() or (nested / "generation_eval_trained_after_sft.jsonl").is_file():
+        return nested
+    return run_dir
+
+
 def scale(value: float, in_min: float, in_max: float, out_min: float, out_max: float) -> float:
     if in_max == in_min:
         return (out_min + out_max) / 2
@@ -358,9 +370,12 @@ def save_loss_svg(points: list[dict[str, Any]], output_path: Path) -> bool:
 
 def write_metric_csv(records: list[dict[str, Any]], output_path: Path) -> None:
     fields = [
+        "model_variant",
         "id",
         "source",
         "difficulty",
+        "structural_difficulty",
+        "difficulty_control",
         "question_type",
         "target_relation",
         "target_question",
@@ -377,9 +392,12 @@ def write_metric_csv(records: list[dict[str, Any]], output_path: Path) -> None:
             metrics = record.get("metrics", {})
             writer.writerow(
                 {
+                    "model_variant": record.get("model_variant", ""),
                     "id": record.get("id", ""),
                     "source": record.get("source", ""),
                     "difficulty": record.get("difficulty", ""),
+                    "structural_difficulty": record.get("structural_difficulty", ""),
+                    "difficulty_control": record.get("difficulty_control", ""),
                     "question_type": record.get("question_type", ""),
                     "target_relation": record.get("target_relation", ""),
                     "target_question": record.get("target_question", ""),
@@ -428,11 +446,72 @@ def main() -> None:
     parser.add_argument("--bert-score-device", default="cpu")
     args = parser.parse_args()
 
-    run_dir = Path(args.run_dir)
+    run_dir = resolve_run_dir(Path(args.run_dir))
     output_dir = Path(args.output_dir) if args.output_dir else run_dir
     output_dir.mkdir(parents=True, exist_ok=True)
 
     eval_jsonl = Path(args.eval_jsonl) if args.eval_jsonl else None
+    if eval_jsonl is None:
+        comparison_paths = [
+            ("base_before_sft", run_dir / "generation_eval_base_before_sft.jsonl"),
+            ("trained_after_sft", run_dir / "generation_eval_trained_after_sft.jsonl"),
+        ]
+        comparison_rows = [
+            (label, path, load_jsonl(path))
+            for label, path in comparison_paths
+            if path.is_file()
+        ]
+        if len(comparison_rows) >= 2:
+            comparison_summary: dict[str, Any] = {}
+            for label, path, records in comparison_rows:
+                if args.compute_bert_score and records:
+                    bert_info = maybe_compute_bert_score(
+                        records,
+                        model_type=args.bert_score_model_type,
+                        batch_size=args.bert_score_batch_size,
+                        device=args.bert_score_device,
+                    )
+                else:
+                    bert_info = {"status": "not_requested"}
+                summary = summarize(records) if records else {"count": 0}
+                summary["bert_score_compute"] = bert_info
+                comparison_summary[label] = {
+                    "records_path": str(path),
+                    "summary": summary,
+                }
+                if records:
+                    write_metric_csv(
+                        records,
+                        output_dir / f"question_generation_metric_report_{label}.csv",
+                    )
+
+            metrics_json_path = output_dir / "generation_eval_summary.json"
+            metrics_json_path.write_text(
+                json.dumps(comparison_summary, indent=2, ensure_ascii=False),
+                encoding="utf-8",
+            )
+            (output_dir / "question_generation_metric_report.json").write_text(
+                json.dumps(comparison_summary, indent=2, ensure_ascii=False),
+                encoding="utf-8",
+            )
+
+            loss_points = load_loss_points(run_dir)
+            loss_history_path = output_dir / "loss_history_for_report.json"
+            loss_history_path.write_text(json.dumps(loss_points, indent=2, ensure_ascii=False), encoding="utf-8")
+            loss_svg_path = output_dir / "loss_curve.svg"
+            has_loss_chart = save_loss_svg(loss_points, loss_svg_path)
+
+            for label, path, _records in comparison_rows:
+                print()
+                print(label)
+                print_summary(
+                    comparison_summary[label]["summary"],
+                    str(path),
+                    loss_svg_path if has_loss_chart else None,
+                )
+            print("Comparison JSON:", metrics_json_path)
+            return
+
     records, source_path = load_generation_records(run_dir, eval_jsonl)
     if args.compute_bert_score and records:
         bert_info = maybe_compute_bert_score(

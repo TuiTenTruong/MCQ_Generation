@@ -11,7 +11,6 @@ from pathlib import Path
 from typing import Any
 
 
-DEFAULT_INPUT = Path("data/kaggle_2k_fixed_input/contexts.jsonl")
 DEFAULT_OUTPUT_DIR = Path("data/kaggle_sft_strict_clean")
 DEFAULT_OUTPUT_ZIP = Path("data/kaggle_sft_strict_clean_upload.zip")
 
@@ -72,12 +71,14 @@ QA_METADATA_KEYS = (
     "answer_span_ner",
 )
 PACKAGE_FILES = (
+    "build_squad_sft_seed_corpus.py",
     "run_question_alignment_smoke.py",
     "kaggle_run_strict_sft_shard.py",
     "report_graph_quality.py",
     "merge_question_alignment_shards.py",
     "build_relation_registry.py",
-    "STRICT_SFT_KAGGLE_FLOW.txt",
+    "report_question_generation_eval.py",
+    "sample_sft_subset.py",
 )
 PACKAGE_DIRS = ("trainmcq_pipeline", "configs")
 
@@ -89,7 +90,15 @@ def parse_args() -> argparse.Namespace:
             "and build a strict-SFT Kaggle upload zip."
         )
     )
-    parser.add_argument("--contexts-jsonl", type=Path, default=DEFAULT_INPUT)
+    parser.add_argument(
+        "--contexts-jsonl",
+        type=Path,
+        required=True,
+        help=(
+            "Gold-QA contexts JSONL. The archived raw_graphs.jsonl files are output "
+            "artefacts, not valid input; see GRAPH_SFT_15K_FLOW.md."
+        ),
+    )
     parser.add_argument(
         "--questions-jsonl",
         type=Path,
@@ -101,11 +110,22 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--shards", type=int, default=1)
     parser.add_argument("--min-question-chars", type=int, default=12)
     parser.add_argument("--max-question-chars", type=int, default=180)
+    parser.add_argument(
+        "--merge-min-sft-rows",
+        type=int,
+        default=15000,
+        help="Minimum SFT rows to use in generated merge/report instructions.",
+    )
     parser.add_argument("--force", action="store_true", help="Replace output-dir/output-zip if they exist.")
     parser.add_argument(
         "--keep-answer-leaks",
         action="store_true",
         help="Diagnostics only. Do not use for SFT training data.",
+    )
+    parser.add_argument(
+        "--disable-difficulty-control",
+        action="store_true",
+        help="Write run instructions that export no-difficulty graph-SFT prompts.",
     )
     return parser.parse_args()
 
@@ -448,17 +468,25 @@ def shard_contexts(contexts: list[dict[str, Any]], shard_count: int) -> list[lis
     return shards
 
 
-def write_run_instructions(path: Path, shard_count: int) -> None:
+def write_run_instructions(
+    path: Path,
+    shard_count: int,
+    *,
+    disable_difficulty_control: bool = False,
+    merge_min_sft_rows: int = 15000,
+) -> None:
     lines = [
-        "Strict SFT Kaggle run",
+        "SQuAD-only graph-SFT Kaggle run",
         "",
         "Upload the generated zip as a Kaggle Dataset, then run:",
         "",
     ]
+    difficulty_arg = " --disable-difficulty-control" if disable_difficulty_control else ""
+    merge_difficulty_arg = " --disable-difficulty-control" if disable_difficulty_control else ""
     for index in range(shard_count):
         lines.append(
             "python /kaggle/input/<dataset>/kaggle_run_strict_sft_shard.py "
-            f"--shard-index {index} --disable-fastcoref --fail-if-incomplete"
+            f"--shard-index {index} --disable-fastcoref --fail-if-incomplete{difficulty_arg}"
         )
     lines.extend(
         [
@@ -466,7 +494,34 @@ def write_run_instructions(path: Path, shard_count: int) -> None:
             "The run writes /kaggle/working/question_alignment_strict_shard00."
             if shard_count == 1
             else "Each run writes /kaggle/working/question_alignment_strict_shardXX.",
-            "Download the shard outputs, merge locally with strict policy, then run report_graph_quality.py.",
+            "",
+            "For long runs, stop gracefully before Kaggle's time limit and save a checkpoint:",
+            "",
+            "python /kaggle/input/<dataset>/kaggle_run_strict_sft_shard.py "
+            f"--shard-index 0 --disable-fastcoref --resume-checkpoint "
+            f"--stop-after-seconds 39600{difficulty_arg}",
+            "",
+            "To continue from a checkpoint uploaded as a separate Kaggle Dataset:",
+            "",
+            "python /kaggle/input/<dataset>/kaggle_run_strict_sft_shard.py "
+            f"--shard-index 0 --disable-fastcoref "
+            f"--checkpoint-input /kaggle/input/<checkpoint-dataset>/question_alignment_checkpoint.json "
+            f"--resume-checkpoint{difficulty_arg}",
+            "",
+            "If the checkpoint already contains every context, use --reuse-checkpoint instead of --resume-checkpoint "
+            "to rebuild artifacts without rerunning graph extraction.",
+            "",
+            "Download every shard output, then run:",
+            "",
+            "python merge_question_alignment_shards.py "
+            "--shard-dirs <downloaded_shard_dir> "
+            "--output-dir data/squad_graph_sft_merged "
+            f"--min-sft-rows {merge_min_sft_rows}{merge_difficulty_arg}",
+            "",
+            "python report_graph_quality.py "
+            f"data/squad_graph_sft_merged --min-sft-rows {merge_min_sft_rows}",
+            "",
+            "The merge fails rather than padding the corpus with oracle repairs or duplicate questions.",
         ]
     )
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
@@ -477,6 +532,9 @@ def write_outputs(
     contexts: list[dict[str, Any]],
     summary: dict[str, Any],
     shard_count: int,
+    *,
+    disable_difficulty_control: bool = False,
+    merge_min_sft_rows: int = 15000,
 ) -> dict[str, Any]:
     output_dir.mkdir(parents=True, exist_ok=True)
     shards = shard_contexts(contexts, shard_count)
@@ -494,6 +552,8 @@ def write_outputs(
             "qa_count": len(questions),
             "context_ids": [context.get("context_id") for context in shard],
             "sft_export_policy": "strict",
+            "dataset_policy": "squad_only" if set(summary.get("source_counts", {})) <= {"squad"} else "provided_gold_qa",
+            "difficulty_control": "disabled" if disable_difficulty_control else "enabled",
         }
         write_jsonl(shard_dir / "contexts.jsonl", shard)
         write_jsonl(shard_dir / "questions.jsonl", questions)
@@ -501,7 +561,12 @@ def write_outputs(
             json.dumps(manifest, ensure_ascii=False, indent=2),
             encoding="utf-8",
         )
-        write_run_instructions(shard_dir / "RUN_INSTRUCTIONS.txt", shard_count)
+        write_run_instructions(
+            shard_dir / "RUN_INSTRUCTIONS.txt",
+            shard_count,
+            disable_difficulty_control=disable_difficulty_control,
+            merge_min_sft_rows=merge_min_sft_rows,
+        )
         shard_summaries.append(
             {
                 "shard_index": index,
@@ -514,13 +579,21 @@ def write_outputs(
 
     write_jsonl(output_dir / "contexts.jsonl", contexts)
     write_jsonl(output_dir / "questions.jsonl", all_questions)
-    write_run_instructions(output_dir / "RUN_INSTRUCTIONS.txt", shard_count)
+    write_run_instructions(
+        output_dir / "RUN_INSTRUCTIONS.txt",
+        shard_count,
+        disable_difficulty_control=disable_difficulty_control,
+        merge_min_sft_rows=merge_min_sft_rows,
+    )
 
     final_summary = {
         **summary,
         "shard_count": shard_count,
         "shards": shard_summaries,
         "sft_export_policy": "strict",
+        "sft_contract": "graph_grounded_gold_question_v1",
+        "difficulty_control": "disabled" if disable_difficulty_control else "enabled",
+        "merge_min_sft_rows": merge_min_sft_rows,
         "kaggle_runner": "kaggle_run_strict_sft_shard.py",
         "quality_gate": "report_graph_quality.py",
     }
@@ -555,8 +628,9 @@ def iter_package_paths(root: Path, output_dir: Path) -> list[Path]:
     paths: list[Path] = []
     for file_name in PACKAGE_FILES:
         path = root / file_name
-        if path.is_file():
-            paths.append(path)
+        if not path.is_file():
+            raise FileNotFoundError(f"Required Kaggle package file is missing: {path}")
+        paths.append(path)
     for dir_name in PACKAGE_DIRS:
         directory = root / dir_name
         if directory.is_dir():
@@ -610,7 +684,14 @@ def main() -> int:
     safe_replace_path(output_zip, args.force)
 
     contexts, summary = clean_contexts(args)
-    final_summary = write_outputs(output_dir, contexts, summary, args.shards)
+    final_summary = write_outputs(
+        output_dir,
+        contexts,
+        summary,
+        args.shards,
+        disable_difficulty_control=args.disable_difficulty_control,
+        merge_min_sft_rows=args.merge_min_sft_rows,
+    )
     package_info = write_package_zip(root, output_dir, output_zip)
     final_summary.update(package_info)
     (output_dir / "summary.json").write_text(

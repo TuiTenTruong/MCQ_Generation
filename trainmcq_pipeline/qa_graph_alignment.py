@@ -52,6 +52,7 @@ GENERIC_ANCHORS = {
     "the company", "the organization", "the group", "the album", "the band",
     "this tour", "this concert tour", "the latter", "the former", "the entity",
     "the person", "the thing", "it", "they", "them", "this", "that", "which",
+    "all", "both", "few", "many", "most", "several", "some",
 }
 PRONOUN_ANCHORS = {
     "he", "him", "his", "she", "her", "hers", "it", "its", "they", "them",
@@ -335,6 +336,20 @@ def relation_specificity(predicate):
         return 0.15, "low"
     if len(tokens) == 1 and next(iter(tokens)) in weak_verbs:
         return 0.15, "low"
+    # A one-word surface relation is not automatically vague.  The registry
+    # can resolve verbs such as ``operate`` onto a closed, questionable
+    # relation.  Preserve that distinction instead of discarding a grounded
+    # fact solely because the extractor emitted the active verb form.
+    try:
+        from .pipeline_config import canonical_relation
+
+        registry_relation = canonical_relation(key)
+        if registry_relation.get("relation_registered") and registry_relation.get("mcq_enabled"):
+            return 0.72, "medium"
+    except Exception:
+        # Alignment must still work when this utility is used without packaged
+        # config files; the normal lexical rules below remain conservative.
+        pass
     if re.search(r"_(?:by|in|on|at|to|from|for|with|of|as|target|object)$", key):
         return 0.72, "medium"
     if re.search(r"_(?:count|amount|price|rate|size|date|year|location|place)$", key):
@@ -775,6 +790,26 @@ def _edge_candidate_for_answer(
     target_name = _node_name(target_id, nodes_by_id)
     object_text = _edge_object_text(edge, nodes_by_id)
     object_type = _edge_object_type(edge, nodes_by_id)
+    predicate = normalize_space(edge.get("predicate", edge.get("key", "")))
+    evidence = _edge_evidence(edge)
+
+    # The graph builder already validates candidates, but alignment used to
+    # select an answer-matching edge without re-checking that its exact
+    # subject--relation--object frame was supported by its own evidence.  This
+    # second, local gate prevents a plausible answer node from turning a weak
+    # extractor edge into gold SFT supervision.
+    from .semantic_validation import relation_evidence_support
+
+    raw_subject = source_name
+    raw_object = object_text or target_name
+    relation_supported, relation_support_reason, relation_support_score = relation_evidence_support({
+        "subject": raw_subject,
+        "predicate": predicate,
+        "object": raw_object,
+        "evidence": evidence,
+    })
+    if not relation_supported:
+        return None
 
     subject_score = max(
         _score_text_match(answer, source_name),
@@ -790,7 +825,6 @@ def _edge_candidate_for_answer(
         return None
 
     edge_id = _edge_id(edge, fallback_index)
-    predicate = normalize_space(edge.get("predicate", edge.get("key", "")))
     if not _edge_relation_compatible_with_question(predicate, question):
         return None
     if object_score >= subject_score:
@@ -813,7 +847,6 @@ def _edge_candidate_for_answer(
     raw_anchor_text = anchor_text
     anchor_node = nodes_by_id.get(anchor_node_id) or {}
     anchor_text = _preferred_anchor_text(raw_anchor_text, anchor_node)
-    evidence = _edge_evidence(edge)
     anchor_candidate = _anchor_candidate(
         anchor_text,
         anchor_node_id,
@@ -979,6 +1012,9 @@ def _edge_candidate_for_answer(
         "supporting_subgraph_strategy": edge.get("supporting_subgraph_strategy", ""),
         "evidence_sentence": output_evidence,
         "evidence_answer_span": evidence_answer_span,
+        "relation_evidence_supported": True,
+        "relation_evidence_support_score": round(float(relation_support_score), 4),
+        "relation_evidence_support_reason": normalize_space(relation_support_reason),
         "path_score_components": path_score_components,
         "edge": edge,
         "graph_origin": edge.get("graph_origin", "raw_extractor_graph"),
@@ -1373,7 +1409,7 @@ def _alignment_candidate_key(candidate):
 
 BOUNDARY_VARIANT_RELATIONS = {
     "achieve", "attack", "average", "describe", "emulate", "face", "find",
-    "increase", "offer", "play", "reduce", "retake", "show", "tend",
+    "incorporate", "increase", "offer", "play", "reduce", "retake", "show", "tend",
 }
 
 
@@ -3540,6 +3576,9 @@ def align_qa_to_graph(qa, result_or_graph, context_id=""):
         "evidence_start": evidence_start,
         "evidence_contains_answer_span": has_gold_evidence_span,
         "evidence_span_method": evidence_span.get("method", "not_found"),
+        "relation_evidence_supported": bool(best_edge.get("relation_evidence_supported")),
+        "relation_evidence_support_score": best_edge.get("relation_evidence_support_score", 0.0),
+        "relation_evidence_support_reason": best_edge.get("relation_evidence_support_reason", ""),
         "path_score_components": best_edge.get("path_score_components", {}),
         "question_family": infer_question_family(question),
         "alignment_score": best_edge.get("score", top_node_score),

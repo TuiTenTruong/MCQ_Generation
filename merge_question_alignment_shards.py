@@ -39,13 +39,18 @@ def parse_args() -> argparse.Namespace:
         help="Number of clean alignments to sample into question_alignment_review.csv.",
     )
     parser.add_argument(
-        "--sft-export-policy",
-        choices=("strict", "oracle_assisted"),
-        default="strict",
+        "--min-sft-rows",
+        type=int,
+        default=15000,
         help=(
-            "SFT filtering policy used when re-exporting the merged bundle. "
-            "Use oracle_assisted only for diagnostics; strict is the production SFT default."
+            "Minimum number of strict raw-graph SFT rows required for a training-ready "
+            "corpus. The command fails below this value; use 0 only for diagnostics."
         ),
+    )
+    parser.add_argument(
+        "--disable-difficulty-control",
+        action="store_true",
+        help="Omit difficulty from merged graph-SFT prompts and mark rows as UNCONTROLLED.",
     )
     parser.add_argument("--seed", type=int, default=40)
     return parser.parse_args()
@@ -114,6 +119,7 @@ def write_merge_manifest(output_dir, *, shard_dirs, shard_counts, duplicate_keys
         "duplicate_count": len(duplicate_keys),
         "duplicate_keys": [f"{kind}:{value}" for kind, value in duplicate_keys[:100]],
         "merged_result_count": merged_count,
+        "difficulty_control": info.get("difficulty_control"),
         "export_info": info,
     }
     path = Path(output_dir) / "merge_manifest.json"
@@ -135,22 +141,35 @@ def main() -> None:
         )
 
     from trainmcq_pipeline.pipeline import save_squad_baseline_outputs
+    from trainmcq_pipeline.graph_sft import save_graph_sft_bundle
 
+    # Keep the historical result/MCQ diagnostics, but do not invoke the
+    # QuestionPlan export.  Production question SFT is built directly from
+    # raw extractor graph alignments and gold questions.
     info = save_squad_baseline_outputs(
         merged,
         baseline_json_path=args.output_dir / RESULTS_FILENAME,
         baseline_csv_path=args.output_dir / "mcq_review.csv",
-        question_sft_jsonl_path=args.output_dir / "question_sft_training.jsonl",
-        question_auxiliary_jsonl_path=args.output_dir / "question_auxiliary_training.jsonl",
-        qa_alignment_jsonl_path=args.output_dir / "qa_alignment.jsonl",
-        question_plan_jsonl_path=args.output_dir / "question_plans.jsonl",
-        qa_oracle_graph_jsonl_path=args.output_dir / "qa_oracle_graphs.jsonl",
-        question_training_metrics_path=args.output_dir / "question_training_metrics.json",
-        question_training_skipped_jsonl_path=args.output_dir / "question_training_skipped.jsonl",
-        question_alignment_review_csv_path=args.output_dir / "question_alignment_review.csv",
-        question_alignment_review_sample_size=args.review_sample_size,
-        question_alignment_review_seed=args.seed,
-        sft_export_policy=args.sft_export_policy,
+        export_question_training=False,
+    )
+    info.update(save_graph_sft_bundle(
+        merged,
+        output_dir=args.output_dir,
+        review_sample_size=args.review_sample_size,
+        review_seed=args.seed,
+        include_difficulty=not args.disable_difficulty_control,
+    ))
+    minimum_rows = max(0, int(args.min_sft_rows))
+    info["minimum_sft_rows"] = minimum_rows
+    split_counts = info.get("split_counts", {}) or {}
+    missing_splits = [
+        split for split in ("train", "validation", "test")
+        if int(split_counts.get(split, 0) or 0) <= 0
+    ]
+    info["missing_splits"] = missing_splits
+    info["training_ready"] = (
+        info["sft_record_count"] >= minimum_rows
+        and (minimum_rows == 0 or not missing_splits)
     )
     manifest_path = write_merge_manifest(
         args.output_dir,
@@ -166,6 +185,13 @@ def main() -> None:
         print(f"  {shard_dir}: {count}")
     print(f"Merged results: {len(merged)}")
     print("Saved:", manifest_path)
+    if not info["training_ready"]:
+        raise RuntimeError(
+            "Strict raw-graph corpus is not training-ready: "
+            f"accepted {info['sft_record_count']} rows, requires {minimum_rows}; "
+            f"missing splits: {missing_splits or 'none'}. "
+            "Add more source QA contexts; do not backfill with oracle repairs or duplicated rows."
+        )
 
 
 if __name__ == "__main__":

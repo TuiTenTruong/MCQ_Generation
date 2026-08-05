@@ -1,16 +1,10 @@
-"""Report graph-extraction quality metrics for a question-alignment shard.
+"""Report raw-graph SFT quality metrics for a question-alignment shard.
 
 Measures the acceptance criteria that gate SFT training:
 
-1. relation_in_question_rate  - share of SFT rows whose target_relation is
-   lexically present in the gold question (label leakage proxy).
-2. top100_predicate_coverage  - share of fact edges covered by the 100 most
-   frequent predicates (schema closure proxy).
-3. bare_preposition_rate      - share of fact edges whose predicate carries no
-   relational meaning.
-4. question_derived_rate      - share of SFT rows whose relation was inferred
-   from the gold question rather than from the graph or evidence.
-5. config_version             - whether the relation registry actually loaded.
+The production corpus is built from raw extractor graph alignments and gold
+questions.  It must contain no oracle/converged graph supervision and every
+accepted relation, answer span, and answer mask must be verified.
 
 Usage:
     python report_graph_quality.py <shard_dir> [--json out.json] [--baseline prev.json]
@@ -72,6 +66,14 @@ def measure_sft(shard_dir: Path) -> dict:
     relation_provenance = collections.Counter()
     oracle_repaired = 0
     raw_nonclean = 0
+    raw_graph_origin = 0
+    relation_support_passed = 0
+    evidence_span_passed = 0
+    masking_passed = 0
+    question_overlap_values = []
+    split_contexts = collections.defaultdict(set)
+    split_counts = collections.Counter()
+    contracts = collections.Counter()
     relations = collections.Counter()
 
     for row in rows:
@@ -83,11 +85,39 @@ def measure_sft(shard_dir: Path) -> dict:
 
         metadata = row.get("validator_metadata", {}) or {}
         provenance = metadata.get("provenance", {}) or {}
-        if provenance.get("oracle_repaired"):
+        contracts[str(row.get("output_contract") or "legacy")] += 1
+        if provenance.get("oracle_repaired") or metadata.get("oracle_repaired"):
             oracle_repaired += 1
-        raw_status = str((provenance.get("raw") or {}).get("status") or "")
+        raw_status = str(
+            (provenance.get("raw") or {}).get("status")
+            or metadata.get("raw_status")
+            or ""
+        )
         if raw_status and raw_status != "aligned":
             raw_nonclean += 1
+        graph_origin = str(
+            (provenance.get("final") or {}).get("graph_origin")
+            or metadata.get("graph_origin")
+            or ""
+        )
+        if graph_origin == "raw_extractor_graph":
+            raw_graph_origin += 1
+        if bool(metadata.get("masking_valid")):
+            masking_passed += 1
+        if bool((metadata.get("evidence_answer_span") or {}).get("valid")):
+            evidence_span_passed += 1
+        if float(metadata.get("relation_support_score", 0.0) or 0.0) >= 0.65:
+            relation_support_passed += 1
+        overlap = metadata.get("question_evidence_overlap")
+        if overlap is not None:
+            try:
+                question_overlap_values.append(float(overlap))
+            except (TypeError, ValueError):
+                pass
+        context_id = str(metadata.get("context_id") or row.get("id") or "")
+        split = str(row.get("split") or "")
+        split_contexts[context_id].add(split)
+        split_counts[split or "unassigned"] += 1
 
         source = str(metadata.get("relation_source") or provenance.get("relation_source") or "")
         relation_sources[source or "unrecorded"] += 1
@@ -115,6 +145,16 @@ def measure_sft(shard_dir: Path) -> dict:
         "unregistered_target_relation_rate": unregistered_rate,
         "oracle_repaired_rate": round(oracle_repaired / total, 4),
         "raw_nonclean_sft_rate": round(raw_nonclean / total, 4),
+        "raw_graph_origin_rate": round(raw_graph_origin / total, 4),
+        "relation_evidence_support_rate": round(relation_support_passed / total, 4),
+        "evidence_answer_span_rate": round(evidence_span_passed / total, 4),
+        "masking_valid_rate": round(masking_passed / total, 4),
+        "mean_question_evidence_overlap": round(
+            sum(question_overlap_values) / len(question_overlap_values), 4
+        ) if question_overlap_values else None,
+        "context_split_leakage_count": sum(1 for splits in split_contexts.values() if len(splits - {""}) > 1),
+        "split_counts": dict(sorted(split_counts.items())),
+        "output_contract_counts": dict(contracts),
         "distinct_target_relations": len(relations),
         "target_relation_hapax_rate": round(hapax / max(len(relations), 1), 4),
         "relation_source_counts": dict(relation_sources.most_common(12)),
@@ -131,7 +171,10 @@ def measure_graphs(shard_dir: Path) -> dict:
     graphs = 0
     topic_index_graphs = 0
 
-    for record in _iter_jsonl(shard_dir / "qa_oracle_graphs.jsonl"):
+    graph_path = shard_dir / "raw_extractor_graphs.jsonl"
+    if not graph_path.exists():
+        graph_path = shard_dir / "qa_oracle_graphs.jsonl"
+    for record in _iter_jsonl(graph_path):
         graph = record.get("graph", {}) or {}
         graphs += 1
         schema = graph.get("schema", {}) or {}
@@ -221,7 +264,10 @@ def measure_difficulty(shard_dir: Path) -> dict:
         metadata = row.get("validator_metadata", {}) or {}
         sources[metadata.get("difficulty_source", "")] += 1
         features = metadata.get("difficulty_features", {}) or {}
-        hops_by_difficulty[row.get("difficulty", "")][features.get("reasoning_hops")] += 1
+        difficulty = row.get("difficulty", "")
+        if str(difficulty).upper() == "UNCONTROLLED":
+            difficulty = row.get("structural_difficulty") or metadata.get("structural_difficulty") or difficulty
+        hops_by_difficulty[difficulty][features.get("reasoning_hops")] += 1
 
     single_hop_share = {}
     for difficulty, counter in hops_by_difficulty.items():
@@ -244,6 +290,11 @@ TARGETS = {
     "unknown_source_family_rate": ("<=", 0.05),
     "oracle_repaired_rate": ("<=", 0.0),
     "raw_nonclean_sft_rate": ("<=", 0.0),
+    "raw_graph_origin_rate": (">=", 1.0),
+    "relation_evidence_support_rate": (">=", 1.0),
+    "evidence_answer_span_rate": (">=", 1.0),
+    "masking_valid_rate": (">=", 1.0),
+    "context_split_leakage_count": ("<=", 0),
 }
 
 # Reported but not gated.  relation_in_question_rate was the leakage proxy used
@@ -274,6 +325,12 @@ def main() -> int:
     parser.add_argument("shard_dir", type=Path)
     parser.add_argument("--json", type=Path, default=None, help="write metrics to this file")
     parser.add_argument("--baseline", type=Path, default=None, help="compare against a previous metrics file")
+    parser.add_argument(
+        "--min-sft-rows",
+        type=int,
+        default=0,
+        help="Fail when fewer than this many accepted SFT rows are present; use 15000 for the final corpus.",
+    )
     args = parser.parse_args()
 
     shard_dir = args.shard_dir
@@ -295,7 +352,10 @@ def main() -> int:
         "topic_membership_edge_rate", "unknown_source_family_rate",
         "relation_in_question_rate", "question_derived_rate",
         "unregistered_target_relation_rate", "oracle_repaired_rate",
-        "raw_nonclean_sft_rate",
+        "raw_nonclean_sft_rate", "raw_graph_origin_rate",
+        "relation_evidence_support_rate", "evidence_answer_span_rate", "masking_valid_rate",
+        "mean_question_evidence_overlap", "context_split_leakage_count",
+        "split_counts",
         "distinct_target_relations", "target_relation_hapax_rate",
     ):
         if key in metrics:
@@ -313,6 +373,27 @@ def main() -> int:
         if status == "FAIL":
             failed += 1
         print(f"  [{status}] {key:38s} {value}  (target {target})")
+
+    minimum_rows = max(0, int(args.min_sft_rows))
+    if minimum_rows:
+        enough_rows = int(metrics.get("sft_rows", 0) or 0) >= minimum_rows
+        if not enough_rows:
+            failed += 1
+        print(
+            f"  [{'PASS' if enough_rows else 'FAIL'}] {'sft_rows':38s} "
+            f"{metrics.get('sft_rows', 0)}  (target >= {minimum_rows})"
+        )
+        split_counts = metrics.get("split_counts", {}) or {}
+        all_splits_present = all(
+            int(split_counts.get(split, 0) or 0) > 0
+            for split in ("train", "validation", "test")
+        )
+        if not all_splits_present:
+            failed += 1
+        print(
+            f"  [{'PASS' if all_splits_present else 'FAIL'}] {'context_level_splits':38s} "
+            f"{split_counts}  (train/validation/test all non-empty)"
+        )
 
     if args.baseline and args.baseline.exists():
         baseline = json.loads(args.baseline.read_text(encoding="utf-8"))

@@ -19,7 +19,11 @@ WIKIDATA_TIMEOUT_SECONDS = 8
 WIKIDATA_SPARQL_TIMEOUT_SECONDS = 12
 WIKIDATA_MAX_ATTEMPTS = 1
 LOG_WIKIDATA_FALLBACK = False
-WIKIDATA_SUPPORTED_TYPES = {"PERSON", "ORG", "LOCATION", "FACILITY", "BODY_OF_WATER", "AWARD"}
+WIKIDATA_SUPPORTED_TYPES = {
+    "PERSON", "ORG", "LOCATION", "FACILITY", "BODY_OF_WATER", "AWARD",
+    "WORK_OF_ART", "PUBLICATION", "NEWSPAPER", "MAGAZINE", "JOURNAL",
+    "YEARBOOK", "ARCHITECTURAL_STYLE", "RELIGION", "CONCEPT",
+}
 PUBLICATION_HINTS = {
     "newspaper", "newspapers", "magazine", "magazines", "journal", "journals",
     "publication", "publications", "paper", "papers", "yearbook", "outlet", "outlets",
@@ -55,6 +59,26 @@ HARD_CONTEXT_STOPWORDS = {
     "from", "as", "at", "within", "itself", "these", "those", "this", "that",
     "some", "many", "much", "which", "who", "what", "where", "when", "how",
 }
+CONCEPT_DEFINITION_HEADS = {
+    "algorithm", "approach", "architecture", "cycle", "effect", "field",
+    "framework", "law", "mechanism", "method", "model", "phenomenon",
+    "principle", "process", "reaction", "system", "task", "technique",
+    "theory",
+}
+
+
+def _env_flag(name, default=False):
+    value = os.environ.get(name)
+    if value is None:
+        return bool(default)
+    return str(value).strip().casefold() not in {"0", "false", "no", "off", ""}
+
+
+def qwen_distractor_generation_enabled():
+    """Use Qwen only as a fallback when WordNet/Wikidata cannot fill options."""
+    if _env_flag("TRAINMCQ_DISABLE_QWEN_DISTRACTORS", False):
+        return False
+    return _env_flag("TRAINMCQ_USE_QWEN_DISTRACTORS", True)
 
 
 def normalize_answer_type_label(answer_type):
@@ -111,6 +135,9 @@ def effective_answer_type(question_data):
     if expected and answer_type_satisfies_expected(fine, expected):
         return expected
 
+    if fine in {"PERSON", "ORG", "LOCATION", "FACILITY"} and evidence_defines_anchor_as_concept(anchor, evidence):
+        return "CONCEPT"
+
     if not fine or fine in {"UNKNOWN", "NONE", "NAN"}:
         return coarse if coarse and coarse not in {"UNKNOWN", "NONE", "NAN"} else "CONCEPT"
     if fine == "CONCEPT" and coarse in {"LOCATION", "FACILITY", "GROUP", "DATE_TIME", "NUMBER", "BODY_OF_WATER", "ORG", "PERSON"}:
@@ -164,6 +191,33 @@ def semantic_bucket(ner_type):
 
 def requested_difficulty(question_data):
     return normalize_space(question_data.get("requested_difficulty", "")).upper()
+
+
+def evidence_defines_anchor_as_concept(anchor, evidence):
+    anchor = normalize_space(anchor)
+    evidence = normalize_space(evidence)
+    if not anchor or not evidence:
+        return False
+    heads = "|".join(re.escape(item) for item in sorted(CONCEPT_DEFINITION_HEADS, key=len, reverse=True))
+    return bool(re.search(
+        rf"\b{re.escape(anchor)}\b\s+(?:is|are|was|were|refers\s+to|means|denotes)\s+"
+        rf"(?:described\s+as\s+)?(?:an?\s+|the\s+)?(?:[a-z][a-z-]*\s+){{0,4}}(?:{heads})\b",
+        evidence,
+        flags=re.IGNORECASE,
+    ))
+
+
+def broad_concept_anchor(anchor):
+    key = normalize_space(anchor).casefold()
+    if not key or key in GENERIC_CONCEPTS or key in HARD_GENERIC_DISTRACTOR_TERMS:
+        return True
+    if re.fullmatch(
+        r"(?:the\s+|a\s+|an\s+)?(?:approach|area|concept|entity|field|framework|"
+        r"idea|item|method|model|process|system|task|technique|thing|topic)",
+        key,
+    ):
+        return True
+    return False
 
 
 def candidate_answer_type(candidate, question_data):
@@ -390,6 +444,18 @@ WORDNET_EXCLUDED_TYPES = {
     "PERSON", "DATE_TIME", "NUMBER", "ORG", "LOCATION", "WORK_OF_ART",
     "PUBLICATION", "NEWSPAPER", "MAGAZINE", "JOURNAL", "YEARBOOK",
 }
+WORDNET_RELATION_PRIORS = {
+    "co_hyponym": 0.86,
+    "co_hyponym_alt_parent": 0.78,
+    "sibling_hyponym": 0.68,
+    "hyponym": 0.56,
+}
+WORDNET_RELATION_LIMITS = {
+    "co_hyponym": 80,
+    "co_hyponym_alt_parent": 40,
+    "sibling_hyponym": 40,
+    "hyponym": 24,
+}
 
 
 def has_common_noun_head(text):
@@ -409,7 +475,11 @@ def wordnet_supports_answer(question_data):
     anchor = normalize_space(question_data.get("anchor", ""))
     if answer_type in WORDNET_EXCLUDED_TYPES:
         return False
-    if is_proper_noun_phrase(anchor) and not has_common_noun_head(anchor):
+    if (
+        is_proper_noun_phrase(anchor)
+        and not has_common_noun_head(anchor)
+        and not evidence_defines_anchor_as_concept(anchor, question_data.get("evidence", ""))
+    ):
         return False
     return answer_type in WORDNET_PRIMARY_TYPES or answer_type == "CONCEPT"
 
@@ -468,9 +538,10 @@ def rank_wordnet_synsets(synsets, question_data, top_k=3):
     return [(synsets[int(idx)], float(scores[int(idx)])) for idx in top_indices]
 
 
-def lemma_records_from_synset(synset, source="wordnet", relation="related", base_score=0.0):
+def lemma_records_from_synset(synset, source="wordnet", relation="related", base_score=0.0, parent_synset=None):
     """Chuyển một synset WordNet thành các bản ghi distractor từ lemma của nó."""
     records = []
+    relation_prior = WORDNET_RELATION_PRIORS.get(relation, 0.35)
     for lemma in synset.lemmas():
         value = normalize_space(lemma.name().replace("_", " "))
         if value:
@@ -479,9 +550,18 @@ def lemma_records_from_synset(synset, source="wordnet", relation="related", base
                 "source": source,
                 "wordnet_relation": relation,
                 "wordnet_synset": synset.name(),
+                "wordnet_lexname": synset.lexname(),
+                "wordnet_definition": synset.definition(),
+                "wordnet_parent_synset": parent_synset.name() if parent_synset is not None else "",
+                "wordnet_relation_prior": round(float(relation_prior), 4),
                 "wordnet_sense_score": round(float(base_score), 4),
             })
     return records
+
+
+def _limited_synsets(items, relation):
+    limit = WORDNET_RELATION_LIMITS.get(relation, 40)
+    return list(items)[:limit]
 
 
 def expand_wordnet_synset(synset, sense_score=0.0, max_depth=2):
@@ -508,6 +588,78 @@ def expand_wordnet_synset(synset, sense_score=0.0, max_depth=2):
                     if cousin != synset:
                         output.extend(lemma_records_from_synset(cousin, relation="cousin", base_score=sense_score - 0.02))
     return output
+
+
+def expand_strong_wordnet_synset(synset, sense_score=0.0, max_depth=1):
+    """Expand near WordNet neighbors only: direct siblings first, no cousins."""
+    output = []
+    for parent_index, hypernym in enumerate(synset.hypernyms()):
+        relation = "co_hyponym" if parent_index == 0 else "co_hyponym_alt_parent"
+        siblings = [item for item in hypernym.hyponyms() if item != synset]
+        siblings = sorted(
+            siblings,
+            key=lambda item: (
+                item.lexname() != synset.lexname(),
+                item.name().casefold(),
+            ),
+        )
+        for sibling in _limited_synsets(siblings, relation):
+            output.extend(lemma_records_from_synset(
+                sibling,
+                relation=relation,
+                base_score=sense_score + WORDNET_RELATION_PRIORS.get(relation, 0.0),
+                parent_synset=hypernym,
+            ))
+            if max_depth >= 2:
+                for child in _limited_synsets(sibling.hyponyms(), "sibling_hyponym"):
+                    output.extend(lemma_records_from_synset(
+                        child,
+                        relation="sibling_hyponym",
+                        base_score=sense_score + WORDNET_RELATION_PRIORS["sibling_hyponym"],
+                        parent_synset=sibling,
+                    ))
+
+    for child in _limited_synsets(synset.hyponyms(), "hyponym"):
+        output.extend(lemma_records_from_synset(
+            child,
+            relation="hyponym",
+            base_score=sense_score + WORDNET_RELATION_PRIORS["hyponym"],
+            parent_synset=synset,
+        ))
+    return output
+
+
+def wordnet_candidate_score(item, question_data, anchor, answer_type):
+    relation_prior = max(0.0, min(1.0, float(item.get("wordnet_relation_prior", 0.35) or 0.35)))
+    sense_score = max(0.0, min(1.0, float(item.get("wordnet_sense_score", 0.0) or 0.0)))
+    candidate = normalize_space(item.get("text", ""))
+    overlap = token_overlap_ratio(candidate, anchor)
+    specificity = candidate_specificity_score(candidate, answer_type)
+    granularity = candidate_granularity_score(candidate, anchor, answer_type)
+    definition_tokens = hard_content_token_set(item.get("wordnet_definition", ""))
+    context_tokens = hard_content_token_set(hard_context_text(question_data))
+    definition_overlap = (
+        len(definition_tokens & context_tokens) / max(1, len(definition_tokens))
+        if definition_tokens else 0.0
+    )
+    same_lexname = (
+        normalize_space(item.get("wordnet_lexname", ""))
+        == normalize_space(item.get("wordnet_source_lexname", ""))
+    )
+    score = (
+        0.42 * relation_prior
+        + 0.18 * sense_score
+        + 0.12 * definition_overlap
+        + 0.12 * specificity
+        + 0.10 * granularity
+        + (0.06 if same_lexname else 0.0)
+        - 0.18 * overlap
+    )
+    if candidate.casefold() in HARD_GENERIC_DISTRACTOR_TERMS:
+        score -= 0.35
+    if len(hard_content_tokens(candidate)) <= 1 and len(hard_content_tokens(anchor)) >= 3:
+        score -= 0.08
+    return max(0.0, min(1.0, score))
 
 
 def wordnet_candidates(question_data, limit=40, top_k_synsets=3, max_depth=2):
@@ -539,7 +691,11 @@ def wordnet_candidates(question_data, limit=40, top_k_synsets=3, max_depth=2):
     ranked_synsets = rank_wordnet_synsets(synsets, question_data, top_k=top_k_synsets)
     output = []
     for synset, sense_score in ranked_synsets:
-        output.extend(expand_wordnet_synset(synset, sense_score=sense_score, max_depth=max_depth))
+        records = expand_strong_wordnet_synset(synset, sense_score=sense_score, max_depth=max_depth)
+        for record in records:
+            record["wordnet_source_synset"] = synset.name()
+            record["wordnet_source_lexname"] = synset.lexname()
+        output.extend(records)
 
     seen = set()
     cleaned = []
@@ -554,11 +710,22 @@ def wordnet_candidates(question_data, limit=40, top_k_synsets=3, max_depth=2):
             continue
         item = dict(item)
         item["text"] = text
+        item["wordnet_candidate_score"] = round(
+            wordnet_candidate_score(item, question_data, anchor, answer_type),
+            4,
+        )
         cleaned.append(item)
         seen.add(key)
-        if len(cleaned) >= limit:
-            break
 
+    cleaned = sorted(
+        cleaned,
+        key=lambda item: (
+            float(item.get("wordnet_candidate_score", 0.0)),
+            float(item.get("wordnet_relation_prior", 0.0)),
+            float(item.get("wordnet_sense_score", 0.0)),
+        ),
+        reverse=True,
+    )[:limit]
     wordnet_cache[cache_key] = list(cleaned)
     return cleaned
 
@@ -579,10 +746,19 @@ def resolve_wikidata_qid(anchor):
 def wikidata_supports_question(question_data):
     """Avoid slow/noisy Wikidata calls for broad or locally contextual anchors."""
     answer_type = effective_answer_type(question_data)
+    anchor = normalize_space(question_data.get("anchor", ""))
     if answer_type not in WIKIDATA_SUPPORTED_TYPES:
         return False
     if answer_type in {"PERSON", "ORG"} and is_publication_context(question_data):
         return False
+    if answer_type == "CONCEPT":
+        if broad_concept_anchor(anchor) or len(anchor.split()) > 6:
+            return False
+        return (
+            evidence_defines_anchor_as_concept(anchor, question_data.get("evidence", ""))
+            or is_title_like_name(anchor, normalize_space)
+            or bool(re.fullmatch(r"[A-Za-z][A-Za-z-]{3,}", anchor))
+        )
     return True
 
 
@@ -658,7 +834,7 @@ def wikidata_candidates(question_data, limit=30):
     except Exception as error:
         wikidata_cache[cache_key] = []
         if LOG_WIKIDATA_FALLBACK:
-            print(f"Wikidata unavailable for {anchor}; using Qwen fallback: {error}")
+            print(f"Wikidata unavailable for {anchor}; continuing with other structured distractor sources: {error}")
         return []
 
 DISTRACTOR_SYSTEM_PROMPT = """
@@ -687,6 +863,8 @@ Return JSON only: {"distractors": ["...", "...", "..."]}.
 
 def qwen_distractor_candidates(question_data, count=8):
     """Nhờ Qwen tạo thêm distractor khi nguồn cấu trúc không đủ."""
+    if not qwen_distractor_generation_enabled():
+        return []
     payload = {
         "question": question_data["question"],
         "correct_answer": question_data["anchor"],
@@ -697,7 +875,11 @@ def qwen_distractor_candidates(question_data, count=8):
         "requested_difficulty": requested_difficulty(question_data) or "EASY",
         "number_of_candidates": count,
     }
-    result = call_qwen(DISTRACTOR_SYSTEM_PROMPT, payload, generation_profile="distractor_generation")
+    try:
+        result = call_qwen(DISTRACTOR_SYSTEM_PROMPT, payload, generation_profile="distractor_generation")
+    except Exception as error:
+        print(f"Qwen distractor fallback unavailable: {type(error).__name__}: {error}")
+        return []
     return [{"text": value, "source": "qwen"} for value in result.get("distractors", [])]
 
 
@@ -731,6 +913,8 @@ Rules:
 
 def emergency_qwen_distractor_candidates(question_data, previous_candidates=None, count=5):
     """Gọi Qwen lần hai với ràng buộc mạnh hơn sau khi bộ trước bị loại."""
+    if not qwen_distractor_generation_enabled():
+        return []
     previous_candidates = previous_candidates or []
     payload = {
         "question": question_data["question"],
@@ -747,7 +931,11 @@ def emergency_qwen_distractor_candidates(question_data, previous_candidates=None
             "same granularity, and no overlap with the failed candidates."
         ),
     }
-    result = call_qwen(EMERGENCY_DISTRACTOR_SYSTEM_PROMPT, payload, generation_profile="distractor_generation")
+    try:
+        result = call_qwen(EMERGENCY_DISTRACTOR_SYSTEM_PROMPT, payload, generation_profile="distractor_generation")
+    except Exception as error:
+        print(f"Qwen emergency distractor fallback unavailable: {type(error).__name__}: {error}")
+        return []
     source = "qwen_emergency_person" if effective_answer_type(question_data) == "PERSON" else "qwen_emergency"
     return [{"text": value, "source": source} for value in result.get("distractors", [])]
 
@@ -1246,13 +1434,13 @@ def rank_candidates(question_data, records):
         overlap_penalty = min(0.70, token_overlap_ratio(record["text"], a))
         fluency_prior = candidate_fluency_prior(record["text"], question_data)
         source_bonus = {
-            "wordnet": 0.10,
-            "qwen": 0.035,
+            "wordnet": 0.13,
+            "qwen": 0.015,
             "qwen_person": 0.045,
             "qwen_publication": 0.045,
-            "qwen_emergency": 0.03,
+            "qwen_emergency": 0.015,
             "qwen_emergency_person": 0.045,
-            "wikidata": 0.045,
+            "wikidata": 0.11,
             "context_graph": 0.035,
             "corpus_graph": 0.035,
             "literal_graph": 0.045,
@@ -1267,6 +1455,8 @@ def rank_candidates(question_data, records):
             min_answer_sim = 0.18
         if target_type in {"ORG", "LOCATION"}:
             min_answer_sim = 0.22
+        if record.get("source") == "wordnet":
+            min_answer_sim = 0.12
         if record.get("source") == "context_graph":
             min_answer_sim = 0.08
         if (target_type in {"ORG", "CONCEPT"} or target_type in PUBLICATION_TYPES) and record.get("source") == "qwen_publication":
@@ -1279,6 +1469,7 @@ def rank_candidates(question_data, records):
             0.45 * float(cross_score)
             + 0.35 * float(answer_sim)
             + 0.12 * float(question_sim)
+            + 0.10 * float(record.get("wordnet_candidate_score", 0.0) or 0.0)
             - 0.05 * float(ev_sim)
             - 0.08 * overlap_penalty
             + fluency_prior
@@ -1311,7 +1502,7 @@ def rank_candidates(question_data, records):
     diversified = []
     for item in ranked:
         src = item["source"]
-        source_limit = {"wordnet": 3, "date_offset": 3, "wikidata": 3, "context_graph": 3, "corpus_graph": 3, "literal_graph": 3, "graph": 3, "qwen": 2, "qwen_person": 3, "qwen_publication": 3, "qwen_emergency": 3, "qwen_emergency_person": 3}.get(src, 2)
+        source_limit = {"wordnet": 3, "date_offset": 3, "wikidata": 3, "context_graph": 3, "corpus_graph": 3, "literal_graph": 3, "graph": 3, "qwen": 3, "qwen_person": 3, "qwen_publication": 3, "qwen_emergency": 3, "qwen_emergency_person": 3}.get(src, 2)
         if source_count.get(src, 0) >= source_limit:
             continue
         diversified.append(item)
@@ -1322,10 +1513,38 @@ def is_named_entity(question_data):
     """Xác định anchor có phải là thực thể đặt tên hay không."""
     answer_type = effective_answer_type(question_data)
     coarse_type = question_data.get("anchor_ner", "")
-    return answer_type in {"PERSON", "ORG"} or coarse_type in {"PERSON", "ORG"}
+    return answer_type in {"PERSON", "ORG"} or (
+        answer_type != "CONCEPT" and coarse_type in {"PERSON", "ORG"}
+    )
+
+
+def generate_structured_distractors(question_data, graph, count=3):
+    """Primary sources are WordNet and Wikidata; Qwen only fills shortages."""
+    records = []
+    target_type = effective_answer_type(question_data)
+    if target_type not in {"DATE_TIME", "NUMBER"}:
+        records.extend(wordnet_candidates(question_data, limit=60, top_k_synsets=3, max_depth=1))
+    if wikidata_supports_question(question_data):
+        records.extend(wikidata_candidates(question_data, limit=30))
+
+    ranked = rank_candidates(question_data, records)
+    selected = select_ranked_distractors(question_data, ranked, count)
+    if len(selected) >= count:
+        return selected, ranked
+
+    qwen_records = qwen_distractor_candidates(question_data, count=max(18, count * 6))
+    if target_type == "PERSON":
+        qwen_records = candidates_with_source(qwen_records, "qwen_person")
+    elif is_publication_context(question_data):
+        qwen_records = candidates_with_source(qwen_records, "qwen_publication")
+    records.extend(qwen_records)
+    ranked = rank_candidates(question_data, records)
+    selected = select_ranked_distractors(question_data, ranked, count)
+    return selected, ranked
 
 
 def generate_distractors(question_data, graph, count=3):
+    return generate_structured_distractors(question_data, graph, count=count)
     """Sinh và xếp hạng các distractor cho một câu hỏi."""
     records = []
 
@@ -1333,11 +1552,16 @@ def generate_distractors(question_data, graph, count=3):
     publication_context = is_publication_context(question_data)
     frequency_question = bool(re.search(r"\bhow\s+often\b|\bhow\s+frequently\b", normalize_space(question_data.get("question", "")).casefold()))
 
-    records.extend(wordnet_candidates(question_data, limit=50, top_k_synsets=3, max_depth=2))
+    if target_type in {"DATE_TIME", "NUMBER"}:
+        records.extend(date_offset_candidates(question_data, limit=10))
+        literal_records = literal_graph_candidates(question_data, graph)
+        records.extend(literal_records)
+    else:
+        records.extend(wordnet_candidates(question_data, limit=50, top_k_synsets=3, max_depth=2))
+        if wikidata_supports_question(question_data):
+            records.extend(wikidata_candidates(question_data, limit=30))
+        literal_records = literal_graph_candidates(question_data, graph)
 
-    records.extend(date_offset_candidates(question_data, limit=10))
-    literal_records = literal_graph_candidates(question_data, graph)
-    records.extend(literal_records)
     records.extend(context_graph_candidates(question_data, graph, limit=40))
 
     if target_type in {"PERSON", "ORG", "LOCATION"} or publication_context:
@@ -1345,9 +1569,6 @@ def generate_distractors(question_data, graph, count=3):
 
     if target_type in {"PERSON", "ORG", "LOCATION"}:
         records.extend(corpus_entity_candidates(question_data, graph, limit=30))
-
-    if is_named_entity(question_data) or target_type == "LOCATION":
-        records.extend(wikidata_candidates(question_data, limit=30))
 
     if target_type == "PERSON" and len(records) < count * 4:
         records.extend(candidates_with_source(qwen_distractor_candidates(question_data, count=18), "qwen_person"))

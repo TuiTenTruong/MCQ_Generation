@@ -3,10 +3,14 @@ from __future__ import annotations
 import argparse
 import json
 import os
+from collections import Counter
 from pathlib import Path
 
 
-DEFAULT_TRIAL_CONTEXTS_PATH = Path("data/trial_squad50_hotpotqa50/contexts.jsonl")
+# There is intentionally no bundled default source corpus: the historical
+# trial path is not part of this repository and the 2k raw-graph artefact is
+# not a valid gold-QA input.  Production callers must name their source file.
+DEFAULT_TRIAL_CONTEXTS_PATH: Path | None = None
 QA_METADATA_KEYS = (
     "source",
     "hotpotqa_id",
@@ -21,7 +25,7 @@ QA_METADATA_KEYS = (
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Run a QA-to-graph alignment/SFT export smoke test."
+        description="Run a raw-graph-to-gold-question SFT export smoke test."
     )
     parser.add_argument(
         "--sample-source",
@@ -33,7 +37,10 @@ def parse_args() -> argparse.Namespace:
         "--contexts-jsonl",
         type=Path,
         default=DEFAULT_TRIAL_CONTEXTS_PATH,
-        help="Prebuilt contexts JSONL used when --sample-source=trial.",
+        help=(
+            "Gold-QA contexts JSONL used when --sample-source=trial. Required for "
+            "the graph-SFT route; see GRAPH_SFT_15K_FLOW.md for its schema."
+        ),
     )
     parser.add_argument("--n-questions", type=int, default=40, help="Number of random SQuAD QA pairs to run.")
     parser.add_argument("--split", default="train", help="SQuAD split to sample from.")
@@ -77,13 +84,9 @@ def parse_args() -> argparse.Namespace:
         help="Number of otherwise-clean alignments to add to the mandatory review rows.",
     )
     parser.add_argument(
-        "--sft-export-policy",
-        choices=("strict", "oracle_assisted"),
-        default="strict",
-        help=(
-            "SFT filtering policy. strict requires clean raw extractor support; "
-            "oracle_assisted also exports final oracle/converged graph rows that pass masking and leakage checks."
-        ),
+        "--disable-difficulty-control",
+        action="store_true",
+        help="Omit difficulty from graph-SFT prompts and mark exported rows as UNCONTROLLED.",
     )
     parser.add_argument(
         "--reuse-checkpoint",
@@ -144,6 +147,10 @@ def select_context_shard(contexts, num_shards=1, shard_index=0):
 
 
 def write_shard_manifest(output_dir, *, total_contexts, selected_contexts, args):
+    source_counts = Counter(str(context.get("source") or "unknown") for context in selected_contexts)
+    dataset_policy = "empty"
+    if source_counts:
+        dataset_policy = "squad_only" if set(source_counts) <= {"squad"} else "mixed_or_custom"
     manifest = {
         "num_shards": int(args.num_shards),
         "shard_index": int(args.shard_index),
@@ -153,6 +160,9 @@ def write_shard_manifest(output_dir, *, total_contexts, selected_contexts, args)
         "selected_text_id_max": max((context.get("text_id") for context in selected_contexts), default=None),
         "contexts_jsonl": str(args.contexts_jsonl),
         "sample_source": args.sample_source,
+        "source_counts": dict(sorted(source_counts.items())),
+        "dataset_policy": dataset_policy,
+        "difficulty_control": "disabled" if args.disable_difficulty_control else "enabled",
     }
     path = Path(output_dir) / "shard_manifest.json"
     with path.open("w", encoding="utf-8") as file:
@@ -389,6 +399,11 @@ def load_contexts_jsonl(path):
 
 def main() -> None:
     args = parse_args()
+    if args.sample_source == "trial" and args.contexts_jsonl is None:
+        raise ValueError(
+            "--contexts-jsonl is required with --sample-source=trial. "
+            "Provide a gold-QA source as described in GRAPH_SFT_15K_FLOW.md."
+        )
     validate_shard_args(args.num_shards, args.shard_index)
     os.environ["TRAINMCQ_USE_REBEL"] = "1" if args.with_rebel else "0"
 
@@ -487,22 +502,24 @@ def main() -> None:
         failed_result_count=failed_result_count,
         args=args,
     )
+    # Save the baseline diagnostics, but export SFT with the direct raw-graph
+    # builder below.  The old QuestionPlan-based export remains available for
+    # backwards-compatible MCQ experiments and is not part of this route.
     info = save_squad_baseline_outputs(
         results,
         baseline_json_path=args.output_dir / "question_alignment_results.json",
         baseline_csv_path=args.output_dir / "mcq_review.csv",
-        question_sft_jsonl_path=args.output_dir / "question_sft_training.jsonl",
-        question_auxiliary_jsonl_path=args.output_dir / "question_auxiliary_training.jsonl",
-        qa_alignment_jsonl_path=args.output_dir / "qa_alignment.jsonl",
-        question_plan_jsonl_path=args.output_dir / "question_plans.jsonl",
-        qa_oracle_graph_jsonl_path=args.output_dir / "qa_oracle_graphs.jsonl",
-        question_training_metrics_path=args.output_dir / "question_training_metrics.json",
-        question_training_skipped_jsonl_path=args.output_dir / "question_training_skipped.jsonl",
-        question_alignment_review_csv_path=args.output_dir / "question_alignment_review.csv",
-        question_alignment_review_sample_size=args.review_sample_size,
-        question_alignment_review_seed=args.seed,
-        sft_export_policy=args.sft_export_policy,
+        export_question_training=False,
     )
+    from trainmcq_pipeline.graph_sft import save_graph_sft_bundle
+
+    info.update(save_graph_sft_bundle(
+        results,
+        output_dir=args.output_dir,
+        review_sample_size=args.review_sample_size,
+        review_seed=args.seed,
+        include_difficulty=not args.disable_difficulty_control,
+    ))
 
     print("Smoke test artifacts:")
     for key, value in info.items():

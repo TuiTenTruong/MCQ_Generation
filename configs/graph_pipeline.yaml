@@ -41,6 +41,19 @@ sft:
   allow_question_derived_relations: false
   # Only relations the registry marks mcq_enabled may become question targets.
   require_registered_relation: true
+  # Gold-question SFT is admitted only from an untouched raw extractor graph.
+  # These thresholds are enforced by trainmcq_pipeline.graph_sft; oracle and
+  # QA-converged edges are diagnostics, never training supervision.
+  graph_sft:
+    min_alignment_score: 0.60
+    min_relation_specificity: 0.50
+    min_question_evidence_overlap: 0.20
+    # Gold question content must be grounded in the full raw subgraph/evidence
+    # supplied to the model, not only in a nearby answer sentence.
+    min_question_prompt_overlap: 0.35
+    # 0 keeps every unique gold QA.  Set a positive value only when a large
+    # corpus is dominated by one relation and must be downsampled.
+    max_rows_per_relation: 0
 
 runtime:
   strict_mode: false

@@ -64,6 +64,7 @@ def sample_balanced(rows: list[dict[str, Any]], total: int, seed: int) -> list[d
         buckets[(row_source(row), row_difficulty(row))].append(row)
 
     desired_keys = [
+        ("squad", "UNCONTROLLED"),
         ("squad", "EASY"),
         ("squad", "MEDIUM"),
         ("squad", "HARD"),
@@ -73,7 +74,9 @@ def sample_balanced(rows: list[dict[str, Any]], total: int, seed: int) -> list[d
     ]
     available_keys = [key for key in desired_keys if buckets.get(key)]
     if not available_keys:
-        raise ValueError("No SQuAD/HotpotQA difficulty buckets were found.")
+        fallback = list(rows)
+        rng.shuffle(fallback)
+        return fallback[:total]
 
     selected: list[dict[str, Any]] = []
     remaining: list[dict[str, Any]] = []
@@ -82,6 +85,9 @@ def sample_balanced(rows: list[dict[str, Any]], total: int, seed: int) -> list[d
         rng.shuffle(bucket)
         selected.extend(bucket[: min(key_quota, len(bucket))])
         remaining.extend(bucket[min(key_quota, len(bucket)) :])
+    for key, bucket in buckets.items():
+        if key not in available_keys:
+            remaining.extend(bucket)
 
     if len(selected) < total:
         rng.shuffle(remaining)

@@ -30,7 +30,7 @@ def _item_get(item, key, default=None):
 
 def _load_split(dataset_name, split, *, dataset_path=None, config_name=None):
     try:
-        from datasets import load_dataset, load_from_disk
+        from datasets import Dataset, concatenate_datasets, load_dataset, load_from_disk
     except ModuleNotFoundError as exc:
         raise ModuleNotFoundError(
             "The 'datasets' package is required to load SQuAD/HotpotQA. "
@@ -39,13 +39,25 @@ def _load_split(dataset_name, split, *, dataset_path=None, config_name=None):
 
     path = Path(dataset_path) if dataset_path else None
     if path and path.exists():
-        dataset = load_from_disk(str(path))
-        try:
-            return dataset[split]
-        except Exception:
-            if split in ("", None):
-                return dataset
-            raise KeyError(f"Split {split!r} not found in local dataset {path}.")
+        if path.is_file() and path.suffix == ".arrow":
+            return Dataset.from_file(str(path))
+        if path.is_dir() and ((path / "dataset_dict.json").exists() or (path / "state.json").exists()):
+            dataset = load_from_disk(str(path))
+            try:
+                return dataset[split]
+            except Exception:
+                if split in ("", None):
+                    return dataset
+                raise KeyError(f"Split {split!r} not found in local dataset {path}.")
+        if path.is_dir():
+            split_name = str(split or "")
+            arrow_files = sorted(path.glob(f"*{split_name}*.arrow")) if split_name else sorted(path.glob("*.arrow"))
+            if arrow_files:
+                datasets = [Dataset.from_file(str(arrow_file)) for arrow_file in arrow_files]
+                return datasets[0] if len(datasets) == 1 else concatenate_datasets(datasets)
+            raise FileNotFoundError(
+                f"Local dataset path {path} is neither a saved HuggingFace dataset nor an Arrow cache directory."
+            )
     if config_name:
         return load_dataset(dataset_name, config_name, split=split)
     return load_dataset(dataset_name, split=split)

@@ -18,8 +18,9 @@ DEFAULT_CONTEXT = (
 
 DEFAULT_ADAPTER_PATH = Path("modal_outputs/qwen25-3b-trainmcq-15k-a10-e2-eval-rerun1")
 QUESTION_SYSTEM_PROMPT = (
-    "You generate one English question from masked graph and evidence. "
-    "Output only the question."
+    "You are a precise educational question writer. "
+    "Generate exactly one grounded English question. "
+    "Output only the question and nothing else."
 )
 
 
@@ -218,7 +219,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--no-qwen-distractors",
         action="store_true",
-        help="Disable Qwen fallback for distractor generation. Useful for fast offline smoke tests.",
+        help="Disable Qwen fallback for distractor generation.",
+    )
+    parser.add_argument(
+        "--use-qwen-distractors",
+        action="store_true",
+        help="Compatibility flag; Qwen distractor fallback is enabled by default unless --no-qwen-distractors is set.",
     )
     parser.add_argument(
         "--warmup-model",
@@ -1648,6 +1654,12 @@ def main() -> None:
         allow_model_downloads=args.allow_model_downloads,
         torch_module=torch,
     )
+
+    if args.no_qwen_distractors:
+        os.environ["TRAINMCQ_DISABLE_QWEN_DISTRACTORS"] = "1"
+    else:
+        os.environ.pop("TRAINMCQ_DISABLE_QWEN_DISTRACTORS", None)
+        os.environ.setdefault("TRAINMCQ_USE_QWEN_DISTRACTORS", "1")
 
     from trainmcq_pipeline import distractor_generator, mcq, qwen, question_generator, runtime
     from trainmcq_pipeline.pipeline import run_pipeline_for_text

@@ -8,6 +8,8 @@ relations:
     family: identity
     aliases:
     - be
+    - became
+    - become
     - categorise_as
     - categorize_as
     - classified_as
@@ -19,7 +21,10 @@ relations:
     - kind_of
     - recognise_as
     - recognize_as
+    - regard
     - regard_as
+    - regarded
+    - regarded_as
     - type_of
     inverse: null
     domain:
@@ -82,7 +87,9 @@ relations:
     canonical_id: defined_as
     family: identity
     aliases:
+    - define
     - define_as
+    - defined
     - definition
     - denote
     - mean
@@ -104,6 +111,10 @@ relations:
     - characterize_as
     - describe
     - describe_as
+    - reflect
+    - reflected
+    - represent_by
+    - represented_by
     inverse: null
     domain:
     - ENTITY
@@ -111,6 +122,27 @@ relations:
     - ATTRIBUTE
     question_types:
     - WHAT_OBJECT
+    mcq_enabled: true
+    manual_prior: 0.8
+  exemplified_by:
+    canonical_id: exemplified_by
+    family: identity
+    aliases:
+    - example_of
+    - examples_include
+    - exemplify_by
+    - illustrated_by
+    - such_as
+    inverse: null
+    domain:
+    - CONCEPT
+    - ENTITY
+    range:
+    - ENTITY
+    - CONCEPT
+    question_types:
+    - WHAT_OBJECT
+    - WHICH_OBJECT
     mcq_enabled: true
     manual_prior: 0.8
   named_after:
@@ -169,15 +201,18 @@ relations:
     canonical_id: has_part
     family: partonomy
     aliases:
+    - come_with
     - comprise
     - comprise_in
     - comprises
     - contain
     - contain_of
     - contains
+    - form_of
     - have_part
     - include
     - include_as
+    - include_for
     - include_in
     - includes
     inverse: null
@@ -242,9 +277,14 @@ relations:
     aliases:
     - be_at
     - be_in
+    - become_in
+    - develop_in
+    - exist_in
     - find_in
     - found_in
+    - lie
     - lie_in
+    - lies
     - live_in
     - locate
     - locate_at
@@ -256,6 +296,7 @@ relations:
     - located_between
     - located_on
     - occupy
+    - remain_in
     - reside_in
     - set_in
     - sit_in
@@ -266,6 +307,7 @@ relations:
     - situated_in
     - situated_on
     - stand_in
+    - stay_in
     inverse: null
     domain:
     - ENTITY
@@ -349,7 +391,9 @@ relations:
     family: temporal
     aliases:
     - air_on
+    - conduct_in
     - conduct_on
+    - conducted_in
     - date
     - happen_in
     - happen_on
@@ -433,7 +477,9 @@ relations:
     - form_in
     - formed_in
     - inception
+    - open
     - open_in
+    - opened
     - opened_in
     - set_up_in
     - start_in
@@ -474,6 +520,7 @@ relations:
     family: temporal
     aliases:
     - print_in
+    - printed_in
     - publish
     - publish_in
     - published
@@ -516,6 +563,9 @@ relations:
     - end_with
     - expire_in
     - expired_in
+    - step_down_in
+    - step_in
+    - stepped_down_in
     inverse: null
     domain:
     - EVENT
@@ -549,6 +599,8 @@ relations:
     aliases:
     - before
     - come_before
+    - follow_by
+    - followed_by
     - precede
     inverse: follows
     domain:
@@ -764,6 +816,8 @@ relations:
     - co_founded_with
     - establish_by
     - established_by
+    - form_by
+    - formed_by
     - found_by
     - founder
     inverse: null
@@ -847,6 +901,9 @@ relations:
     canonical_id: features
     family: participation
     aliases:
+    - display
+    - displayed
+    - displays
     - feature
     - featured
     - portray
@@ -873,7 +930,9 @@ relations:
     - play_in
     - play_on
     - sign_for
+    - sign_on
     - sign_with
+    - signed_on
     inverse: null
     domain:
     - PERSON
@@ -882,6 +941,24 @@ relations:
     question_types:
     - WHICH_ORGANIZATION
     - WHO
+    mcq_enabled: true
+    manual_prior: 0.8
+  plays:
+    canonical_id: plays
+    family: participation
+    aliases:
+    - play
+    - played
+    inverse: null
+    domain:
+    - PERSON
+    - ORGANIZATION
+    range:
+    - ENTITY
+    - CONCEPT
+    question_types:
+    - WHAT_OBJECT
+    - WHICH_OBJECT
     mcq_enabled: true
     manual_prior: 0.8
   performs_in:
@@ -913,7 +990,11 @@ relations:
     - fight_in
     - involve_in
     - involved_in
+    - join_in
+    - joined_in
     - participate_in
+    - serve_in
+    - served_in
     - take_part_in
     inverse: null
     domain:
@@ -924,6 +1005,64 @@ relations:
     question_types:
     - WHO
     - WHICH_PERSON
+    mcq_enabled: true
+    manual_prior: 0.8
+  incorporates:
+    canonical_id: incorporates
+    family: partonomy
+    aliases:
+    - incorporate
+    - incorporate_of
+    - incorporated
+    - incorporated_of
+    inverse: null
+    domain:
+    - ENTITY
+    - CONCEPT
+    range:
+    - ENTITY
+    - CONCEPT
+    question_types:
+    - WHAT_OBJECT
+    - WHICH_OBJECT
+    mcq_enabled: true
+    manual_prior: 0.8
+  attempts:
+    canonical_id: attempts
+    family: participation
+    aliases:
+    - attempt
+    - attempted
+    inverse: null
+    domain:
+    - PERSON
+    - ORGANIZATION
+    - EVENT
+    range:
+    - EVENT
+    - CONCEPT
+    question_types:
+    - WHAT_OBJECT
+    - WHICH_OBJECT
+    mcq_enabled: true
+    manual_prior: 0.8
+  consumes:
+    canonical_id: consumes
+    family: participation
+    aliases:
+    - consume
+    - consumed
+    inverse: null
+    domain:
+    - PERSON
+    - ORGANIZATION
+    - ENTITY
+    range:
+    - ENTITY
+    - CONCEPT
+    question_types:
+    - WHAT_OBJECT
+    - WHICH_OBJECT
     mcq_enabled: true
     manual_prior: 0.8
   has_occupation:
@@ -1101,6 +1240,8 @@ relations:
     - headed_by
     - lead_by
     - leader
+    - rule_by
+    - ruled_by
     - run_by
     - under_command_of
     inverse: leads
@@ -1118,18 +1259,44 @@ relations:
     canonical_id: operated_by
     family: organisation
     aliases:
+    - maintain
     - maintain_by
+    - maintained
     - maintained_by
+    - maintains
     - manage_by
     - managed_by
     - operate
     - operate_by
+    - serve_by
+    - served_by
     - staff_by
     - staffed_by
     inverse: null
     domain:
     - ENTITY
     range:
+    - ORGANIZATION
+    question_types:
+    - WHO
+    - WHICH_ORGANIZATION
+    mcq_enabled: true
+    manual_prior: 0.8
+  held_by:
+    canonical_id: held_by
+    family: organisation
+    aliases:
+    - hold_by
+    - remain_with
+    - remained_with
+    - retain_by
+    - retained_by
+    inverse: null
+    domain:
+    - ENTITY
+    - CONCEPT
+    range:
+    - PERSON
     - ORGANIZATION
     question_types:
     - WHO
@@ -1209,6 +1376,8 @@ relations:
     - adapt_from
     - base_on
     - based_on
+    - borrow_from
+    - borrowed_from
     - derive_from
     - derived_from
     - influence
@@ -1253,9 +1422,11 @@ relations:
     - allows
     - contribute_to
     - enable
+    - encourage
     - help
     - make_possible
     - permit
+    - promote
     inverse: null
     domain:
     - CONCEPT
@@ -1264,6 +1435,85 @@ relations:
     question_types:
     - WHAT_OBJECT
     - WHY_CAUSE
+    mcq_enabled: true
+    manual_prior: 0.8
+  provides:
+    canonical_id: provides
+    family: causal
+    aliases:
+    - grant
+    - granted
+    - grants
+    - offer
+    - offered
+    - offers
+    - provide
+    - provided
+    - support
+    - supported
+    - supports
+    inverse: null
+    domain:
+    - ENTITY
+    - ORGANIZATION
+    - CONCEPT
+    range:
+    - CONCEPT
+    - ENTITY
+    question_types:
+    - WHAT_OBJECT
+    - WHICH_OBJECT
+    mcq_enabled: true
+    manual_prior: 0.8
+  changes_to:
+    canonical_id: changes_to
+    family: causal
+    aliases:
+    - change_to
+    - changed_to
+    - extend
+    - extend_to
+    - extended
+    - extends
+    - increase
+    - increase_from
+    - increased
+    - increases
+    - limit_to
+    - limited_to
+    - reduce
+    - reduced
+    - reduces
+    - rise_in
+    inverse: null
+    domain:
+    - ENTITY
+    - CONCEPT
+    range:
+    - ENTITY
+    - CONCEPT
+    - NUMBER
+    question_types:
+    - WHAT_OBJECT
+    - HOW_MANY
+    mcq_enabled: true
+    manual_prior: 0.8
+  focuses_on:
+    canonical_id: focuses_on
+    family: causal
+    aliases:
+    - focus_on
+    - focused_on
+    inverse: null
+    domain:
+    - ENTITY
+    - CONCEPT
+    range:
+    - ENTITY
+    - CONCEPT
+    question_types:
+    - WHAT_OBJECT
+    - WHICH_OBJECT
     mcq_enabled: true
     manual_prior: 0.8
   used_for:
@@ -1315,6 +1565,7 @@ relations:
     - use_in
     - utilise_in
     - utilize_in
+    - work_on
     inverse: null
     domain:
     - ENTITY
@@ -1324,6 +1575,67 @@ relations:
     question_types:
     - WHERE
     - WHAT_OBJECT
+    mcq_enabled: true
+    manual_prior: 0.8
+  issued:
+    canonical_id: issued
+    family: purpose
+    aliases:
+    - issue
+    - issue_to
+    - issued_to
+    - issues
+    inverse: null
+    domain:
+    - PERSON
+    - ORGANIZATION
+    - ENTITY
+    range:
+    - ENTITY
+    - CONCEPT
+    question_types:
+    - WHAT_OBJECT
+    - WHICH_OBJECT
+    mcq_enabled: true
+    manual_prior: 0.8
+  sent_to:
+    canonical_id: sent_to
+    family: purpose
+    aliases:
+    - send
+    - send_to
+    - sent
+    inverse: null
+    domain:
+    - ENTITY
+    - CONCEPT
+    range:
+    - ENTITY
+    - LOCATION
+    - CONCEPT
+    question_types:
+    - WHERE
+    - WHAT_OBJECT
+    - WHICH_OBJECT
+    mcq_enabled: true
+    manual_prior: 0.8
+  protected_from:
+    canonical_id: protected_from
+    family: causal
+    aliases:
+    - protect_from
+    - protects_from
+    inverse: null
+    domain:
+    - ENTITY
+    - PERSON
+    - ORGANIZATION
+    range:
+    - CONCEPT
+    - EVENT
+    question_types:
+    - WHAT_OBJECT
+    - WHY_CAUSE
     mcq_enabled: true
     manual_prior: 0.8
   made_of:
@@ -1360,6 +1672,27 @@ relations:
     question_types:
     - HOW
     - WHAT_OBJECT
+    mcq_enabled: true
+    manual_prior: 0.8
+  begins_with:
+    canonical_id: begins_with
+    family: partonomy
+    aliases:
+    - began_with
+    - begin_with
+    - start_with
+    - started_with
+    - starts_with
+    inverse: null
+    domain:
+    - ENTITY
+    - CONCEPT
+    range:
+    - ENTITY
+    - CONCEPT
+    question_types:
+    - WHAT_OBJECT
+    - WHICH_OBJECT
     mcq_enabled: true
     manual_prior: 0.8
   has_count:
@@ -1525,11 +1858,21 @@ relations:
     aliases:
     - accord_to
     - according_to
+    - announce
     - announce_by
+    - announce_on
+    - announced
     - announced_by
+    - claim
     - claim_by
+    - claimed
+    - declare
+    - declare_in
+    - declared
     - report_by
+    - state
     - state_by
+    - stated
     - write_about_by
     inverse: null
     domain:
@@ -1574,9 +1917,15 @@ relations:
     - honour_with
     - nominate_for
     - nominated_for
+    - receive
     - receive_award
+    - receive_with
+    - received
+    - received_with
+    - receives
     - win
     - won
+    - won_in
     inverse: null
     domain:
     - PERSON
@@ -1584,6 +1933,138 @@ relations:
     range:
     - CONCEPT
     question_types:
+    - WHAT_OBJECT
+    - WHICH_OBJECT
+    mcq_enabled: true
+    manual_prior: 0.8
+  accepts:
+    canonical_id: accepts
+    family: communication
+    aliases:
+    - accept
+    - accepted
+    inverse: null
+    domain:
+    - PERSON
+    - ORGANIZATION
+    - ENTITY
+    range:
+    - CONCEPT
+    - ENTITY
+    question_types:
+    - WHAT_OBJECT
+    - WHICH_OBJECT
+    mcq_enabled: true
+    manual_prior: 0.8
+  adopts:
+    canonical_id: adopts
+    family: communication
+    aliases:
+    - adopt
+    - adopted
+    inverse: null
+    domain:
+    - PERSON
+    - ORGANIZATION
+    - ENTITY
+    range:
+    - CONCEPT
+    - ENTITY
+    question_types:
+    - WHAT_OBJECT
+    - WHICH_OBJECT
+    mcq_enabled: true
+    manual_prior: 0.8
+  defeats:
+    canonical_id: defeats
+    family: participation
+    aliases:
+    - capture
+    - captured
+    - captures
+    - defeat
+    - defeat_in
+    - defeated
+    - destroy
+    - destroyed
+    - destroys
+    - kill
+    - killed
+    - kills
+    - overran
+    - overrun
+    - overrun_of
+    inverse: null
+    domain:
+    - PERSON
+    - ORGANIZATION
+    - EVENT
+    range:
+    - PERSON
+    - ORGANIZATION
+    - LOCATION
+    question_types:
+    - WHO
+    - WHAT_OBJECT
+    - WHICH_OBJECT
+    mcq_enabled: true
+    manual_prior: 0.8
+  hosts:
+    canonical_id: hosts
+    family: participation
+    aliases:
+    - host
+    - hosted
+    inverse: null
+    domain:
+    - ENTITY
+    - ORGANIZATION
+    - LOCATION
+    range:
+    - EVENT
+    - ENTITY
+    question_types:
+    - WHAT_OBJECT
+    - WHICH_OBJECT
+    mcq_enabled: true
+    manual_prior: 0.8
+  loses:
+    canonical_id: loses
+    family: participation
+    aliases:
+    - lose
+    - lost
+    inverse: null
+    domain:
+    - PERSON
+    - ORGANIZATION
+    - EVENT
+    range:
+    - PERSON
+    - ORGANIZATION
+    - ENTITY
+    question_types:
+    - WHO
+    - WHAT_OBJECT
+    - WHICH_OBJECT
+    mcq_enabled: true
+    manual_prior: 0.8
+  wins_at:
+    canonical_id: wins_at
+    family: participation
+    aliases:
+    - win_at
+    - won_at
+    inverse: null
+    domain:
+    - PERSON
+    - ORGANIZATION
+    - EVENT
+    range:
+    - LOCATION
+    - EVENT
+    question_types:
+    - WHERE
     - WHAT_OBJECT
     - WHICH_OBJECT
     mcq_enabled: true
@@ -1647,6 +2128,9 @@ relations:
     aliases:
     - create
     - created
+    - introduce
+    - introduced
+    - introduces
     inverse: created_by
     domain:
     - PERSON
@@ -1659,6 +2143,24 @@ relations:
     - WHICH_OBJECT
     mcq_enabled: true
     manual_prior: 0.8
+  made_in:
+    canonical_id: made_in
+    family: creation
+    aliases:
+    - make_in
+    inverse: null
+    domain:
+    - WORK_OF_ART
+    - PRODUCT
+    - ENTITY
+    range:
+    - LOCATION
+    - DATE_TIME
+    question_types:
+    - WHERE
+    - WHEN
+    mcq_enabled: true
+    manual_prior: 0.8
   builds:
     canonical_id: builds
     family: creation
@@ -1668,6 +2170,9 @@ relations:
     - construct
     - constructed
     - constructs
+    - rebuild
+    - rebuilds
+    - rebuilt
     inverse: developed_by
     domain:
     - PERSON
@@ -1719,6 +2224,8 @@ relations:
     - captains
     - command
     - commands
+    - elect
+    - elected
     - head
     - heads
     - lead
@@ -1732,6 +2239,42 @@ relations:
     question_types:
     - WHAT_OBJECT
     - WHICH_ORGANIZATION
+    mcq_enabled: true
+    manual_prior: 0.8
+  elected_by:
+    canonical_id: elected_by
+    family: organisation
+    aliases:
+    - elect_by
+    inverse: null
+    domain:
+    - PERSON
+    - ORGANIZATION
+    range:
+    - PERSON
+    - ORGANIZATION
+    question_types:
+    - WHO
+    - WHICH_ORGANIZATION
+    mcq_enabled: true
+    manual_prior: 0.8
+  elected_in:
+    canonical_id: elected_in
+    family: temporal
+    aliases:
+    - elect_in
+    - vote_in
+    - voted_in
+    inverse: null
+    domain:
+    - PERSON
+    - ORGANIZATION
+    range:
+    - DATE_TIME
+    - LOCATION
+    question_types:
+    - WHEN
+    - WHERE
     mcq_enabled: true
     manual_prior: 0.8
   owns:

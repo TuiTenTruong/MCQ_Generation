@@ -36,7 +36,6 @@ from .claim_store import (
     claims_to_dicts,
 )
 from .qa_graph_alignment import group_squad_rows, stable_id
-from .question_training_data import save_question_training_bundle
 from .pipeline_config import config_manifest
 from .runtime import runtime_manifest
 
@@ -463,6 +462,11 @@ def save_question_training_outputs(
     review_seed=42,
     sft_export_policy="strict",
 ):
+    # Keep the legacy QuestionPlan exporter lazy.  The production graph-SFT
+    # route imports this module to run graph extraction, but must not load or
+    # execute QuestionPlan/QuestionStem code merely to write diagnostics.
+    from .question_training_data import save_question_training_bundle
+
     output = save_question_training_bundle(
         results,
         sft_jsonl_path=sft_jsonl_path,

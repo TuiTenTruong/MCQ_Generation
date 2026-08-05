@@ -21,6 +21,7 @@ RUN_VOLUME_NAME = "trainmcq-qwen-sft-runs"
 HF_CACHE_VOLUME_NAME = "trainmcq-qwen-hf-cache"
 RUNS_MOUNT = "/runs"
 HF_CACHE_MOUNT = "/cache"
+HF_SECRET_NAME = "huggingface"
 
 DEFAULT_MODEL_ID = "Qwen/Qwen2.5-3B-Instruct"
 DEFAULT_SFT_JSONL = "data/question_sft_clean_v2_5k/question_sft_training.jsonl"
@@ -28,6 +29,7 @@ DEFAULT_SFT_JSONL = "data/question_sft_clean_v2_5k/question_sft_training.jsonl"
 
 run_volume = modal.Volume.from_name(RUN_VOLUME_NAME, create_if_missing=True)
 hf_cache_volume = modal.Volume.from_name(HF_CACHE_VOLUME_NAME, create_if_missing=True)
+hf_secret = modal.Secret.from_name(HF_SECRET_NAME)
 
 image = (
     modal.Image.debian_slim(python_version="3.12")
@@ -75,8 +77,10 @@ def _local_default_run_name() -> str:
     cpu=8,
     memory=32768,
     volumes={RUNS_MOUNT: run_volume, HF_CACHE_MOUNT: hf_cache_volume},
+    secrets=[hf_secret],
 )
 def train_qwen_trainmcq_sft(sft_jsonl_gzip: bytes, config: dict[str, Any] | None = None) -> dict[str, Any]:
+    import contextlib
     import inspect
 
     import torch
@@ -115,6 +119,7 @@ def train_qwen_trainmcq_sft(sft_jsonl_gzip: bytes, config: dict[str, Any] | None
         "preview_samples": 8,
         "eval_generation_samples": 128,
         "eval_max_new_tokens": 96,
+        "eval_base_model": True,
         "auto_resume": True,
         "commit_checkpoints": True,
     }
@@ -160,11 +165,25 @@ def train_qwen_trainmcq_sft(sft_jsonl_gzip: bytes, config: dict[str, Any] | None
             raise ValueError("No SFT rows were provided.")
         return rows
 
-    def split_rows(rows: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    def split_rows(rows: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
+        explicit_splits = {str(row.get("split", "")).strip().casefold() for row in rows}
+        if explicit_splits and explicit_splits <= {"train", "validation", "test"}:
+            train = [row for row in rows if str(row.get("split", "")).strip().casefold() == "train"]
+            validation = [row for row in rows if str(row.get("split", "")).strip().casefold() == "validation"]
+            test = [row for row in rows if str(row.get("split", "")).strip().casefold() == "test"]
+            if not train or not validation or not test:
+                raise ValueError(
+                    "Explicit graph-SFT splits must contain non-empty train, validation, and test partitions."
+                )
+            return train, validation, test
         shuffled = list(rows)
         random.Random(int(cfg["seed"])).shuffle(shuffled)
         eval_count = max(1, int(round(len(shuffled) * float(cfg["eval_ratio"])))) if len(shuffled) >= 20 else 0
-        return shuffled[eval_count:] if eval_count else shuffled, shuffled[:eval_count]
+        return (
+            shuffled[eval_count:] if eval_count else shuffled,
+            shuffled[:eval_count],
+            [],
+        )
 
     def row_value(row: dict[str, Any], *keys: str) -> str:
         metadata = row.get("validator_metadata")
@@ -198,7 +217,7 @@ def train_qwen_trainmcq_sft(sft_jsonl_gzip: bytes, config: dict[str, Any] | None
         return max(checkpoints, key=checkpoint_step) if checkpoints else None
 
     rows = load_rows(sft_text)
-    train_rows, eval_rows = split_rows(rows)
+    train_rows, eval_rows, test_rows = split_rows(rows)
 
     print("Torch:", torch.__version__)
     print("CUDA build:", torch.version.cuda)
@@ -208,12 +227,30 @@ def train_qwen_trainmcq_sft(sft_jsonl_gzip: bytes, config: dict[str, Any] | None
     print("GPU:", torch.cuda.get_device_name(0))
     print("Run name:", cfg["run_name"])
     print("Output dir:", output_dir)
-    print(f"SFT rows: {len(rows)} | train: {len(train_rows)} | eval: {len(eval_rows)}")
+    print(
+        f"SFT rows: {len(rows)} | train: {len(train_rows)} | "
+        f"validation: {len(eval_rows)} | test: {len(test_rows)}"
+    )
 
     set_seed(int(cfg["seed"]))
     random.seed(int(cfg["seed"]))
 
-    tokenizer = AutoTokenizer.from_pretrained(str(cfg["model_id"]), trust_remote_code=True, use_fast=True)
+    hf_token = os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN")
+    model_id = str(cfg["model_id"])
+    if model_id.startswith("meta-llama/") and not hf_token:
+        raise RuntimeError(
+            "HF_TOKEN is required for gated Meta Llama models. "
+            "Create Modal secret 'huggingface' with HF_TOKEN=<your Hugging Face token>."
+        )
+    hub_kwargs: dict[str, Any] = {"token": hf_token} if hf_token else {}
+    print("HF token available:", bool(hf_token))
+
+    tokenizer = AutoTokenizer.from_pretrained(
+        model_id,
+        trust_remote_code=True,
+        use_fast=True,
+        **hub_kwargs,
+    )
     if tokenizer.pad_token is None:
         tokenizer.pad_token = tokenizer.eos_token
     tokenizer.padding_side = "right"
@@ -238,7 +275,7 @@ def train_qwen_trainmcq_sft(sft_jsonl_gzip: bytes, config: dict[str, Any] | None
     else:
         model_kwargs["torch_dtype"] = compute_dtype
 
-    model = AutoModelForCausalLM.from_pretrained(str(cfg["model_id"]), **model_kwargs)
+    model = AutoModelForCausalLM.from_pretrained(model_id, **model_kwargs, **hub_kwargs)
     model.config.use_cache = False
     if bool(cfg["use_4bit"]):
         model = prepare_model_for_kbit_training(model)
@@ -259,8 +296,9 @@ def train_qwen_trainmcq_sft(sft_jsonl_gzip: bytes, config: dict[str, Any] | None
     model.print_trainable_parameters()
 
     system_prompt = (
-        "You are a precise educational item writer. Follow the requested task exactly. "
-        "Output only the requested answer."
+        "You are a precise educational question writer. "
+        "Generate exactly one grounded English question. "
+        "Output only the question and nothing else."
     )
 
     def build_train_text(row: dict[str, Any]) -> tuple[str, str]:
@@ -379,11 +417,16 @@ def train_qwen_trainmcq_sft(sft_jsonl_gzip: bytes, config: dict[str, Any] | None
     if final_eval_metrics:
         trainer.save_metrics("eval", final_eval_metrics)
 
-    def generate(row: dict[str, Any]) -> str:
+    def generate(row: dict[str, Any], *, use_adapter: bool = True) -> str:
         prompt, _target = build_train_text(row)
         encoded = tokenizer(prompt, return_tensors="pt", add_special_tokens=False)
         encoded = {key: value.to(model.device) for key, value in encoded.items()}
-        with torch.no_grad():
+        adapter_context = contextlib.nullcontext()
+        if not use_adapter:
+            if not hasattr(model, "disable_adapter"):
+                raise RuntimeError("Cannot disable adapter for base-model generation comparison.")
+            adapter_context = model.disable_adapter()
+        with adapter_context, torch.no_grad():
             generated = model.generate(
                 **encoded,
                 max_new_tokens=int(cfg["eval_max_new_tokens"]),
@@ -394,23 +437,60 @@ def train_qwen_trainmcq_sft(sft_jsonl_gzip: bytes, config: dict[str, Any] | None
         new_tokens = generated[0][encoded["input_ids"].shape[-1] :]
         return tokenizer.decode(new_tokens, skip_special_tokens=True).strip()
 
-    generation_rows = eval_rows[: int(cfg["eval_generation_samples"] or 0)]
+    def generation_record(row: dict[str, Any], index: int, *, model_variant: str, generated_question: str) -> dict[str, Any]:
+        return {
+            "index": index,
+            "id": str(row.get("id", "")),
+            "task": str(row.get("task", "")),
+            "source": row_value(row, "source", "source_dataset", "dataset_source"),
+            "difficulty": row_value(row, "difficulty", "sampling_difficulty"),
+            "structural_difficulty": row_value(row, "structural_difficulty"),
+            "difficulty_control": row_value(row, "difficulty_control"),
+            "question_type": str(row.get("question_type") or ""),
+            "target_relation": str(row.get("target_relation") or ""),
+            "target_question": target_for_row(row),
+            "generated_question": generated_question,
+            "model_variant": model_variant,
+            "metrics": {},
+        }
+
+    # Test rows are never seen by the optimiser or validation loss.  Prefer
+    # them for generation quality reporting when a graph-SFT corpus supplies
+    # its deterministic context-level splits.
+    generation_rows = (test_rows or eval_rows)[: int(cfg["eval_generation_samples"] or 0)]
+    base_generation_records: list[dict[str, Any]] = []
     generation_records: list[dict[str, Any]] = []
+    base_generation_error = ""
     model.eval()
+    if generation_rows and bool(cfg.get("eval_base_model", True)):
+        try:
+            for index, row in enumerate(generation_rows):
+                base_generation_records.append(
+                    generation_record(
+                        row,
+                        index,
+                        model_variant="base_before_sft",
+                        generated_question=generate(row, use_adapter=False),
+                    )
+                )
+        except Exception as error:
+            base_generation_error = str(error)
+            print(f"Base-model generation comparison skipped: {error}")
+            base_generation_records = []
+    if base_generation_records:
+        (output_dir / "generation_eval_base_before_sft.jsonl").write_text(
+            "\n".join(json.dumps(record, ensure_ascii=False) for record in base_generation_records) + "\n",
+            encoding="utf-8",
+        )
+
     for index, row in enumerate(generation_rows):
         generation_records.append(
-            {
-                "index": index,
-                "id": str(row.get("id", "")),
-                "task": str(row.get("task", "")),
-                "source": row_value(row, "source", "source_dataset", "dataset_source"),
-                "difficulty": row_value(row, "difficulty", "sampling_difficulty"),
-                "question_type": str(row.get("question_type") or ""),
-                "target_relation": str(row.get("target_relation") or ""),
-                "target_question": target_for_row(row),
-                "generated_question": generate(row),
-                "metrics": {},
-            }
+            generation_record(
+                row,
+                index,
+                model_variant="trained_after_sft",
+                generated_question=generate(row, use_adapter=True),
+            )
         )
     if generation_records:
         (output_dir / "generation_eval_trained_after_sft.jsonl").write_text(
@@ -435,6 +515,8 @@ def train_qwen_trainmcq_sft(sft_jsonl_gzip: bytes, config: dict[str, Any] | None
         "sft_rows": len(rows),
         "train_rows": len(train_rows),
         "eval_rows": len(eval_rows),
+        "test_rows": len(test_rows),
+        "split_mode": "explicit_context" if test_rows else "legacy_record_random",
         "task_counts": counter_for(rows, "task"),
         "difficulty_counts": counter_for(rows, "difficulty", "sampling_difficulty"),
         "source_counts": counter_for(rows, "source_dataset", "dataset_source", "source"),
@@ -448,6 +530,9 @@ def train_qwen_trainmcq_sft(sft_jsonl_gzip: bytes, config: dict[str, Any] | None
         "metrics": train_result.metrics,
         "final_eval_metrics": final_eval_metrics,
         "generation_eval_records": len(generation_records),
+        "base_generation_eval_records": len(base_generation_records),
+        "base_generation_error": base_generation_error,
+        "eval_base_model": bool(cfg.get("eval_base_model", True)),
     }
     (output_dir / "trainmcq_modal_run_summary.json").write_text(
         json.dumps(summary, indent=2, ensure_ascii=False),
@@ -483,6 +568,7 @@ def main(
     preview_samples: int = 8,
     eval_generation_samples: int = 128,
     eval_max_new_tokens: int = 96,
+    eval_base_model: bool = True,
     auto_resume: bool = True,
     commit_checkpoints: bool = True,
 ) -> None:
@@ -519,6 +605,7 @@ def main(
         "preview_samples": preview_samples,
         "eval_generation_samples": eval_generation_samples,
         "eval_max_new_tokens": eval_max_new_tokens,
+        "eval_base_model": eval_base_model,
         "auto_resume": auto_resume,
         "commit_checkpoints": commit_checkpoints,
     }
